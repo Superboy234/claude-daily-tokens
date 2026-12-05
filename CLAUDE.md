@@ -1,0 +1,56 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+A Claude Code **mod** (a plugin whose behaviour is a hooks module, not a CLI tool or web app) named `daily-tokens`. It draws a usage card and status strip above the prompt and a details pane: 5-hour/weekly limits, latest-call speed, context fill, cache hit rate, and token usage priced at API list prices. The repository is also its own plugin marketplace (`.claude-plugin/marketplace.json`, `source: "./"`), so users install it with `/plugin install daily-tokens --marketplace Superboy234/claude-daily-tokens`. UI strings are Chinese.
+
+## Commands
+
+There is no build step or package.json; the engine compiles `hooks/register.tsx` itself.
+
+```
+claude plugin validate .   # manifest, marketplace, hooks module as the engine reads them, plus TS diagnostics
+claude plugin test .       # runs hooks/*.test.tsx against the engine (no fs/network)
+claude --plugin-dir .      # run a session with the mod loaded from this folder (hot-reloads on save)
+```
+
+On this machine `claude` may not be on PATH; the desktop app bundles one at `%LOCALAPPDATA%\Claude-Data\<id>\claude-code\<version>\<hash>\claude.exe`.
+
+`tsconfig.json` extends `.claude-plugin/types/tsconfig.json`, which the engine writes (and gitignores) when it loads the mod. `tsc -p .` only works after a session has loaded the mod from this folder; otherwise rely on `claude plugin validate`, which reports the same TS errors as warnings.
+
+## Hooks-module rules that bite
+
+These are enforced at load time; a violation means the whole mod silently does not load in a session (validate shows it):
+
+- The module runs with no Node and no DOM. All I/O goes through `$` (`$.fs`, `$.session`, `$.clock`, `$.ui`, ...).
+- `$` may only be passed to **function declarations at the top level of the file** (or imported ones). Helpers like `refresh($)`, `scanFile($, ...)` are top-level for this reason; do not move them inside `register` or into arrow consts.
+- Streaming events (`turn.step`) must be hooked with `async function* ($, e, next)` and `yield* next(e)`.
+- Elements come from `$.ui.resolve(e)` per surface (`terminal`, `desktop`, `vscode`, `mobile`); `Svg` exists only on desktop/mobile, so every Svg has a text fallback.
+- `types/index.d.ts` is the state contract: it may only export types plus the `declare module 'claude-code'` block (no `export {}`). An atom created with `{ shape }` must be declared as `Shaped<T>` there. Bump the atom's shape tag (`stats-2`, `live-1`, `call-1`) whenever the stored value's fields change, so values persisted by an older version are dropped instead of misread.
+
+## Architecture (hooks/register.tsx)
+
+Four state atoms feed two `ui.render` hooks:
+
+| Atom | Written by | Holds |
+|---|---|---|
+| `stats` | `refresh()` -> `snapshot()` | today / 7-day / per-model / per-hour aggregates, 5h & 7d window spend, session totals, last call from transcript |
+| `live` | `refreshLive()` via `$.session.usage()` | rate-limit windows (`five_hour`, `seven_day`, `percentUsed`, `resetsAt`) and context fill |
+| `call` | `turn.step` hook (main loop only) | timing of the latest model call: tokens/s, duration, new vs cached input |
+| `collapsed` | strip button | whether the card is hidden |
+
+**Scanning** (`refresh`): derives `~/.claude` from `$.session.info().transcriptPath`, then reads every `projects/*/*.jsonl` and `<session>/subagents/*.jsonl` modified in the last 7 days. Reads are incremental (per-file byte offsets in module state), in <=4 MiB byte ranges cut at the last newline. Assistant entries are deduped globally by `message.id:requestId` (resumed sessions copy earlier messages) and summed into 10-minute buckets; everything else is derived from the buckets. Module state resets on every hot reload, which triggers a full rescan.
+
+**Triggers**: `session.start` (registers `/tokens`, opens the pane, starts a 30 s `$.clock.every`), `turn.complete`, `session.measure` (limits/context only), `turn.step` (call timing).
+
+**Pricing**: `PRICES` is an ordered regex table (more specific model ids first): input/output/cache-read per MTok; cache writes are 1.25x input (5 m) / 2x (1 h, from `cache_creation.ephemeral_1h_input_tokens`); `usage.speed === 'fast'` doubles everything. Unknown models fall back to Opus 5.5 pricing and render with `*`.
+
+**Band (`AbovePrompt`)**: the strip (with the buttons) renders first so it is never pushed out of view; below it, `cardSvg()` draws the whole card as one SVG. Desktop stretches an Svg to the slot unless given `width`/`height` props, so the card is sized explicitly: the band reports `e.props.bodyColumns`, measured at about 13 px per column on desktop (`COL_PX`); below 760 px it switches to the 520-wide compact layout. Card height is `CARD_H`; the band has a limited height, so keep it short.
+
+**Pane (`Pane`, id `daily-tokens`)**: limit cards with `ringSvg`, today's tiles, `mixSvg`, `barsSvg` (hourly and 7-day), `modelsSvg`. Limit projections (`outlook()`) extrapolate the average rate since the window started (`resetsAt` minus 5 h / 7 d).
+
+## Tests
+
+`hooks/render.test.tsx` mounts the band and pane on several surfaces with seeded state: a `state.get` hook returns `{ value: { shape, value }, version }` keyed by atom key, so the seeded shape tags must match the atoms'. Text inside an Svg is not findable, so assertions target `Text` nodes (the strip, the terminal fallback, pane section titles).
