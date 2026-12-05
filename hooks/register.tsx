@@ -705,7 +705,7 @@ export const register: Register = on => {
     const limits = (lv?.limits ?? []).filter(l => l.kind === 'five_hour' || l.kind === 'seven_day')
     const hit = s?.sessionHit ?? null
     // Each item: a dim label, a value in its metric's own colour, a dim note.
-    type Part = { key: string; label?: string; value: string; color?: string; note?: string; warn?: string }
+    type Part = { key: string; label?: string; value: string; color?: string; note?: string; hot?: boolean }
     const parts: Part[] = []
     if (c?.tokensPerSecond != null) parts.push({ key: 'tps', value: `${Math.round(c.tokensPerSecond)}`, note: 'tok/s' })
     if (lv?.contextPercent != null) parts.push({ key: 'ctx', label: 'Ctx', value: `${Math.round(lv.contextPercent)}%`, color: lv.contextPercent >= 80 ? levelColor(lv.contextPercent) : '#4F8EF7' })
@@ -718,7 +718,9 @@ export const register: Register = on => {
         value: `${Math.round(l.percentUsed)}%`,
         color: levelColor(l.percentUsed),
         note: fmtReset(o.left, l.kind),
-        warn: o.fullAt !== null ? `⚠${fmtClock(o.fullAt)}满` : undefined,
+        // Projected to run out before the reset: tint the countdown instead of
+        // adding text, so the strip stays short (the card shows the time).
+        hot: o.fullAt !== null,
       })
     }
     if (s) parts.push({ key: 'today', label: '今日', value: `≈${fmtUsd(totalOf(s.cost))}`, color: '#F5B759' })
@@ -746,8 +748,7 @@ export const register: Register = on => {
                 {i > 0 ? <Text dimColor> · </Text> : null}
                 {p.label ? <Text dimColor>{p.label} </Text> : null}
                 <Text color={p.color} bold>{p.value}</Text>
-                {p.note ? <Text dimColor italic> {p.note}</Text> : null}
-                {p.warn ? <Text color="#EF4444"> {p.warn}</Text> : null}
+                {p.note ? (p.hot ? <Text color="#EF4444" italic> {p.note}</Text> : <Text dimColor italic> {p.note}</Text>) : null}
               </Text>
             ))}
           </Text>
