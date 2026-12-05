@@ -348,6 +348,9 @@ const KINDS = ['input', 'cacheWrite', 'cacheRead', 'output'] as const
 const ACCENT = '#D97757'
 const CARD_H = 196
 const COL_PX = 13 // desktop px per reported column, measured
+const CARD_MIN_W = 480 // below this the card is laid out at 480 and scaled down
+const CARD_BASE_W = 640 // above this the card also grows: laid out narrower, drawn larger
+const CARD_MAX_ZOOM = 1.5
 const MUTED = '#8b8b8b'
 
 function fmtTokens(n: number): string {
@@ -504,10 +507,13 @@ function barsSvg(values: { v: number; label: string; tip: string }[], hi: number
 
 
 // The dense "latest call" card, drawn as one picture so it lays out exactly.
-type CardData = { s: Stats | null; lv: Live | null; c: Call | null; now: number; compact: boolean }
+type CardData = { s: Stats | null; lv: Live | null; c: Call | null; now: number; width: number; zoom?: number }
 
-function cardSvg({ s, lv, c, now, compact }: CardData): string {
-  const W = compact ? 520 : 760, H = CARD_H
+// Laid out for the width it is given (not scaled from a fixed design), so the
+// tiles, bars and limit row use the whole slot at any window size.
+function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
+  const W = Math.max(CARD_MIN_W, Math.round(width)), H = CARD_H
+  const compact = W < 640
   const F = "system-ui,-apple-system,'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif"
   const fg = '#ECECEC', dim = '#9A9A9A', faint = '#6E6E6E', line = '#343434', tileBg = '#262626', cardBg = '#1C1C1C'
   const blue = '#4F8EF7', light = '#A9C8FF', green = '#34D399'
@@ -522,7 +528,7 @@ function cardSvg({ s, lv, c, now, compact }: CardData): string {
   const left = ctxT !== null ? Math.max(0, win - ctxT) : null
   const t = (x: number, y: number, txt: string, o: string = '') => `<text x="${x}" y="${y}" ${o}>${esc(txt)}</text>`
 
-  let g = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="${F}" font-size="12" fill="${fg}">`
+  let g = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${Math.round(W * zoom)}" height="${Math.round(H * zoom)}" font-family="${F}" font-size="12" fill="${fg}">`
   g += `<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="${cardBg}" stroke="${line}"/>`
 
   // header
@@ -530,6 +536,7 @@ function cardSvg({ s, lv, c, now, compact }: CardData): string {
   let cx = W - 16
   const chip = (label: string, fill: string, color: string) => {
     const w = [...label].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? 11.5 : 6.8), 0) + 18
+    if (cx - w < 112) return '' // no room beside the title
     cx -= w
     const out = `<rect x="${cx}" y="8" width="${w}" height="20" rx="6" fill="${fill}"/>` + t(cx + w / 2, 22, label, `text-anchor="middle" font-size="11.5" fill="${color}" font-weight="600"`)
     cx -= 6
@@ -586,17 +593,20 @@ function cardSvg({ s, lv, c, now, compact }: CardData): string {
   const shortModel = model.replace(/^claude-/, '')
   g += t(64, ry + 14, shortModel || '—', `font-size="13" font-weight="700"`)
   const limits = (lv?.limits ?? []).filter(l => l.kind === 'five_hour' || l.kind === 'seven_day')
-  let lx = compact ? 148 : 250
+  // Limits share the space right of the model name equally.
+  const lStart = compact ? 148 : Math.max(200, Math.min(320, W * 0.28))
+  const slot = limits.length > 0 ? (W - 16 - lStart) / limits.length : 0
+  let lx = lStart
   for (const l of limits) {
     const o = outlook(l, now)
     const col = levelColor(l.percentUsed)
     g += `<rect x="${lx}" y="${ry - 2}" width="28" height="22" rx="6" fill="#2E2E2E"/>` + t(lx + 14, ry + 13, l.kind === 'five_hour' ? '5h' : '7d', `text-anchor="middle" font-size="11.5" font-weight="700"`)
-    const barX = lx + 36, barW = compact ? 48 : 96
+    const barX = lx + 36, barW = Math.max(28, Math.min(260, slot - 36 - 108))
     g += `<rect x="${barX}" y="${ry + 7}" width="${barW}" height="3" rx="1.5" fill="#3A3A3A"/>`
     g += `<rect x="${barX}" y="${ry + 7}" width="${(barW * Math.min(100, l.percentUsed) / 100).toFixed(1)}" height="3" rx="1.5" fill="${col}"/>`
     g += t(barX + barW + 10, ry + 14, `${Math.round(l.percentUsed)}%`, `font-size="14" font-weight="700" fill="${col}"`)
     g += t(barX + barW + (compact ? 46 : 52), ry + 14, fmtReset(o.left, l.kind), `font-size="12.5" font-style="italic" fill="${dim}"`)
-    lx += compact ? 186 : 255
+    lx += slot
   }
   if (limits.length === 0) g += t(lx, ry + 14, '额度：等待下一次回复（仅订阅账户）', `font-size="11.5" fill="${dim}"`)
   return g + '</svg>'
@@ -728,10 +738,10 @@ export const register: Register = on => {
 
     // The band reports its width in columns; on desktop a column is ~13px.
     const cols = typeof e.props.bodyColumns === 'number' ? e.props.bodyColumns : 80
-    const slotPx = Math.max(240, cols * COL_PX - 8)
-    const compact = slotPx < 760
-    const cardW = Math.min(compact ? 520 : 760, slotPx)
-    const cardH = Math.round((CARD_H * cardW) / (compact ? 520 : 760))
+    const cardW = Math.max(240, cols * COL_PX - 8)
+    // Wider than the base design: lay out at width/zoom and draw it zoom times
+    // larger, so a wide window gets bigger type as well as longer bars.
+    const zoom = cardW > CARD_BASE_W ? Math.min(CARD_MAX_ZOOM, cardW / CARD_BASE_W) : 1
     const shown = isCollapsed
       ? parts
       : [
@@ -766,7 +776,7 @@ export const register: Register = on => {
       <Box flexDirection="column" gap={1}>
         {strip}
         {Svg ? (
-          <Svg key="card" width={cardW} height={cardH} source={cardSvg({ s, lv, c, now, compact })} alt="本轮最新调用：速度、上下文、缓存命中与额度" />
+          <Svg key="card" width={cardW} source={cardSvg({ s, lv, c, now, width: cardW / zoom, zoom })} alt="本轮最新调用：速度、上下文、缓存命中与额度" />
         ) : (
           <Box key="card" flexDirection="column">
             <Text bold>本轮最新调用 {s ? <Text dimColor>· 第 {s.sessionCalls} 次</Text> : null}</Text>
