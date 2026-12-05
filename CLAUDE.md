@@ -18,7 +18,16 @@ claude --plugin-dir .      # run a session with the mod loaded from this folder 
 
 On this machine `claude` may not be on PATH; the desktop app bundles one at `%LOCALAPPDATA%\Claude-Data\<id>\claude-code\<version>\<hash>\claude.exe`.
 
-`tsconfig.json` extends `.claude-plugin/types/tsconfig.json`, which the engine writes (and gitignores) when it loads the mod. `tsc -p .` only works after a session has loaded the mod from this folder; otherwise rely on `claude plugin validate`, which reports the same TS errors as warnings.
+`tsconfig.json` extends `.claude-plugin/types/tsconfig.json`, which the engine writes (and gitignores) when it loads the mod. `tsc -p .` only works after a session has loaded the mod from this folder; otherwise rely on `claude plugin validate`, which reports the same TS errors as warnings. Its one standing warning, that `CLAUDE.md` at the plugin root is not loaded as context, is expected.
+
+## Releasing
+
+Installed copies update only when `version` in `.claude-plugin/plugin.json` changes, so bump it with every pushed change, then refresh an install:
+
+```
+claude plugin marketplace update claude-daily-tokens
+claude plugin update daily-tokens@claude-daily-tokens   # takes effect in new sessions
+```
 
 ## Hooks-module rules that bite
 
@@ -37,7 +46,7 @@ Four state atoms feed two `ui.render` hooks:
 | Atom | Written by | Holds |
 |---|---|---|
 | `stats` | `refresh()` -> `snapshot()` | today / 7-day / per-model / per-hour aggregates, 5h & 7d window spend, session totals, last call from transcript |
-| `live` | `refreshLive()` via `$.session.usage()` | rate-limit windows (`five_hour`, `seven_day`, `percentUsed`, `resetsAt`) and context fill |
+| `live` | `refreshLive()` via `$.session.usage()` | rate-limit windows (`five_hour`, `seven_day`, `percentUsed`, `resetsAt`) and context fill. `mergeLimits()` keeps both rows when a reading omits one (it does right after a 5h reset) and shows a window past its reset as 0% / 未开始 |
 | `call` | `turn.step` hook (main loop only) | timing of the latest model call: tokens/s, duration, new vs cached input |
 | `collapsed` | strip button | whether the card is hidden |
 
@@ -47,7 +56,7 @@ Four state atoms feed two `ui.render` hooks:
 
 **Pricing**: `PRICES` is an ordered regex table (more specific model ids first): input/output/cache-read per MTok; cache writes are 1.25x input (5 m) / 2x (1 h, from `cache_creation.ephemeral_1h_input_tokens`); `usage.speed === 'fast'` doubles everything. Unknown models fall back to Opus 5.5 pricing and render with `*`.
 
-**Band (`AbovePrompt`)**: the strip (with the buttons) renders first so it is never pushed out of view; below it, `cardSvg()` draws the whole card as one SVG. Desktop stretches an Svg to the slot unless given `width`/`height` props, so the card is sized explicitly: the band reports `e.props.bodyColumns`, measured at about 13 px per column on desktop (`COL_PX`); `cardSvg({ width, zoom })` lays the card out at that width (tiles, bars and the limit row spread to fill it). Above `CARD_BASE_W` (640) it also zooms, up to `CARD_MAX_ZOOM`: laid out at width/zoom and drawn larger. Below `CARD_MIN_W` (480) it lays out at 480 and scales down. The Svg gets no `height` prop, so its box follows the drawn card with no blank space. Card height is `CARD_H`; the band has a limited height, so keep it short.
+**Band (`AbovePrompt`)**: the strip (with the buttons) renders first so it is never pushed out of view; below it, `cardSvg()` draws the whole card as one SVG. With no `width` prop desktop stretches an Svg to the slot, so the card gets an explicit width: the band reports `e.props.bodyColumns`, measured at about 13 px per column on desktop (`COL_PX`); `cardSvg({ width, zoom })` lays the card out at that width (tiles, bars and the limit row spread to fill it). Above `CARD_BASE_W` (640) it also zooms, up to `CARD_MAX_ZOOM`: laid out at width/zoom and drawn larger. Below `CARD_MIN_W` (480) it lays out at 480 and scales down. The Svg gets no `height` prop, so its box follows the drawn card with no blank space. Card height is `CARD_H` (times the zoom); the band has a limited height, so keep it short. The strip is one truncating line: when expanded it shows only 本会话 and 今日, and the full metrics line (tok/s, Ctx, Cache, 5h, 7d) appears when collapsed. Signal states with color, not extra text (a limit projected to run out before its reset tints its countdown red; the card's header chip carries the time), or the tail gets cut off.
 
 **Pane (`Pane`, id `daily-tokens`)**: limit cards with `ringSvg`, today's tiles, `mixSvg`, `barsSvg` (hourly and 7-day), `modelsSvg`. Limit projections (`outlook()`) extrapolate the average rate since the window started (`resetsAt` minus 5 h / 7 d).
 
