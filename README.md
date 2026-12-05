@@ -1,0 +1,37 @@
+# claude-daily-tokens
+
+A Claude Code mod that shows your usage at a glance, right above the prompt:
+
+- **5-hour and weekly limits**: the percentages and reset times Claude Code itself reports, a countdown, and a warning when the current pace would run a window out before it resets.
+- **Latest call**: output speed (tokens/s), end-to-end time, context window fill, and cache hit rate for the call and the session.
+- **Today and the last 7 days**: token usage across every local session (subagents included), priced at Anthropic's API list prices as an "API-equivalent" estimate. This is not what a subscription is charged.
+
+The band above the prompt has a card plus a one-line status strip (**收起** collapses it to the strip). **详情** opens a side pane with limit gauges, today's mix and hourly cost, a 7-day chart and a per-model breakdown. `/tokens` opens the pane too. The UI text is in Chinese.
+
+Limits appear only on a Claude subscription, after the first reply in a session.
+
+## Install
+
+At the prompt of a terminal session:
+
+```
+/plugin install daily-tokens --marketplace Superboy234/claude-daily-tokens
+```
+
+Answer `y` to add the marketplace, then pick a scope (the user scope makes it load in every session).
+
+From a shell:
+
+```
+claude plugin install daily-tokens --marketplace Superboy234/claude-daily-tokens
+```
+
+In the desktop app, where `/plugin` does not run: click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `Superboy234/claude-daily-tokens`, then **Add plugin**.
+
+## How costs are estimated
+
+Each assistant message in `~/.claude/projects/**/*.jsonl` is priced by its model at API list prices (USD per million tokens). Cache writes cost 1.25× input for a 5-minute TTL and 2× for 1 hour; fast mode costs 2×. A model the table does not know is priced as Opus 5.5 and marked `*`. Messages repeated across resumed sessions are counted once.
+
+## License
+
+MIT

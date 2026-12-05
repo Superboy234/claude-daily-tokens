@@ -1,0 +1,13 @@
+{
+  "name": "claude-daily-tokens",
+  "description": "Claude Code usage at a glance: limits, latest-call speed, context, cache and API-equivalent cost",
+  "owner": {
+    "name": "Superboy234"
+  },
+  "plugins": [
+    {
+      "name": "daily-tokens",
+      "source": "./"
+    }
+  ]
+}
