@@ -263,6 +263,26 @@ function snapshot(lv: Live | null, error: string | null): Stats {
   }
 }
 
+// A measurement can leave out a window (after a reset the new 5-hour window has
+// not started yet, or the reply carried no limits at all). Keep the 5h and 7d
+// rows anyway: fall back to the last reading, and once its reset time has
+// passed show it as a fresh, unstarted window (0%, no countdown).
+function mergeLimits(fresh: LimitRow[], prev: LimitRow[], now: number): LimitRow[] {
+  const out = fresh.slice()
+  const subscribed = fresh.length > 0 || prev.length > 0
+  for (const kind of ['five_hour', 'seven_day']) {
+    if (out.some(l => l.kind === kind)) continue
+    const p = prev.find(l => l.kind === kind)
+    if (p) out.push(p)
+    else if (subscribed) out.push({ kind, percentUsed: 0, resetsAt: null })
+  }
+  for (const p of prev) if (!out.some(l => l.kind === p.kind)) out.push(p)
+  return out.map(l => {
+    const reset = l.resetsAt ? Date.parse(l.resetsAt) : NaN
+    return Number.isFinite(reset) && reset <= now ? { kind: l.kind, percentUsed: 0, resetsAt: null } : l
+  })
+}
+
 async function refreshLive($: EngineInterface): Promise<Live | null> {
   try {
     const u = await $.session.usage()
@@ -273,9 +293,8 @@ async function refreshLive($: EngineInterface): Promise<Live | null> {
       contextWindow: u.context.window,
       contextPercent: u.context.percent ?? null,
     }
-    // Keep the last limits reading when a measurement comes back without one.
     const prev = await read($, live)
-    if (lv.limits.length === 0 && prev) lv.limits = prev.limits
+    lv.limits = mergeLimits(lv.limits, prev?.limits ?? [], lv.updatedAt)
     await update($, live, () => lv)
     return lv
   } catch {
@@ -371,7 +390,7 @@ function hitOf(t: TokenCounts): number | null {
 }
 
 function fmtReset(ms: number | null, kind: string): string {
-  if (ms === null) return ''
+  if (ms === null) return '未开始'
   const m = Math.max(0, Math.round(ms / 60000))
   if (kind === 'five_hour' || m < 1440) return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}`
   return `${Math.round(m / 1440)}d`
