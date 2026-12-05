@@ -46,7 +46,7 @@ Four state atoms feed two `ui.render` hooks:
 | Atom | Written by | Holds |
 |---|---|---|
 | `stats` | `refresh()` -> `snapshot()` | today / 7-day / per-model / per-hour aggregates, 5h & 7d window spend, session totals, last call from transcript |
-| `live` | `refreshLive()` via `$.session.usage()` | rate-limit windows (`five_hour`, `seven_day`, `percentUsed`, `resetsAt`) and context fill. `mergeLimits()` keeps both rows when a reading omits one (it does right after a 5h reset) and shows a window past its reset as 0% / 未开始 |
+| `live` | `refreshLive()` via `$.session.usage()` | rate-limit windows (`five_hour`, `seven_day`, `percentUsed`, `resetsAt`) and context fill. `mergeLimits()` keeps both rows when a reading omits one (it does right after a 5h reset) and shows a window past its reset as 0% / 未开始. The engine has no limits until this session gets an API response, so the last reading is also saved to `$.store` (`limits-1`, shared by all sessions) and a new session starts from it |
 | `call` | `turn.step` hook (main loop only) | timing of the latest model call: tokens/s, duration, new vs cached input |
 | `collapsed` | strip button | whether the card is hidden |
 

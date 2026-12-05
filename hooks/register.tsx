@@ -283,6 +283,30 @@ function mergeLimits(fresh: LimitRow[], prev: LimitRow[], now: number): LimitRow
   })
 }
 
+const LIMITS_KEY = 'limits-1'
+
+async function loadLimits($: EngineInterface): Promise<LimitRow[]> {
+  try {
+    const v = (await $.store.get(LIMITS_KEY)) as { limits?: LimitRow[] } | undefined
+    return Array.isArray(v?.limits) ? v.limits.filter(l => typeof l?.kind === 'string' && typeof l.percentUsed === 'number') : []
+  } catch {
+    return []
+  }
+}
+
+let savedLimits = ''
+
+async function saveLimits($: EngineInterface, limits: LimitRow[]): Promise<void> {
+  const json = JSON.stringify(limits)
+  if (json === savedLimits) return
+  try {
+    await $.store.set(LIMITS_KEY, { at: Date.now(), limits })
+    savedLimits = json
+  } catch {
+    // Another session holds the store's lock; the next reading saves it.
+  }
+}
+
 async function refreshLive($: EngineInterface): Promise<Live | null> {
   try {
     const u = await $.session.usage()
@@ -294,7 +318,13 @@ async function refreshLive($: EngineInterface): Promise<Live | null> {
       contextPercent: u.context.percent ?? null,
     }
     const prev = await read($, live)
-    lv.limits = mergeLimits(lv.limits, prev?.limits ?? [], lv.updatedAt)
+    // The engine has limits only after an API response in this session, so a
+    // new session starts with none: fall back to the last reading any session
+    // saved in the shared store (mergeLimits zeroes windows that reset since).
+    let prevLimits = prev?.limits ?? []
+    if (prevLimits.length === 0) prevLimits = await loadLimits($)
+    lv.limits = mergeLimits(lv.limits, prevLimits, lv.updatedAt)
+    if (u.rateLimits.length > 0) await saveLimits($, lv.limits)
     await update($, live, () => lv)
     return lv
   } catch {

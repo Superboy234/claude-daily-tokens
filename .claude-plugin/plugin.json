@@ -1,6 +1,6 @@
 {
   "name": "daily-tokens",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Claude Code usage at a glance: 5-hour and weekly limits with reset countdowns, latest-call speed, context and cache hit rate, plus today's and the last 7 days' token usage priced at API list rates",
   "author": { "name": "Superboy234" },
   "license": "MIT",
