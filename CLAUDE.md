@@ -37,7 +37,7 @@ These are enforced at load time; a violation means the whole mod silently does n
 - `$` may only be passed to **function declarations at the top level of the file** (or imported ones). Helpers like `refresh($)`, `scanFile($, ...)` are top-level for this reason; do not move them inside `register` or into arrow consts.
 - Streaming events (`turn.step`) must be hooked with `async function* ($, e, next)` and `yield* next(e)`.
 - Elements come from `$.ui.resolve(e)` per surface (`terminal`, `desktop`, `vscode`, `mobile`); `Svg` exists only on desktop/mobile, so every Svg has a text fallback.
-- `types/index.d.ts` is the state contract: it may only export types plus the `declare module 'claude-code'` block (no `export {}`). An atom created with `{ shape }` must be declared as `Shaped<T>` there. Bump the atom's shape tag (`stats-2`, `live-1`, `call-1`) whenever the stored value's fields change, so values persisted by an older version are dropped instead of misread.
+- `types/index.d.ts` is the state contract: it may only export types plus the `declare module 'claude-code'` block (no `export {}`). An atom created with `{ shape }` must be declared as `Shaped<T>` there. Bump the atom's shape tag (`stats-3`, `live-1`, `call-1`) whenever the stored value's fields change, so values persisted by an older version are dropped instead of misread.
 
 ## Architecture (hooks/register.tsx)
 
@@ -45,12 +45,12 @@ Four state atoms feed two `ui.render` hooks:
 
 | Atom | Written by | Holds |
 |---|---|---|
-| `stats` | `refresh()` -> `snapshot()` | today / 7-day / per-model / per-hour aggregates, 5h & 7d window spend, session totals, last call from transcript |
+| `stats` | `refresh()` -> `snapshot()` | today's totals and models; 30 daily rows (by kind); a 7x24 `heat` grid; 7-day `models7` and `projects` (named by the entry's `cwd` basename); 5h & 7d window spend; session totals; last call from transcript |
 | `live` | `refreshLive()` via `$.session.usage()` | rate-limit windows (`five_hour`, `seven_day`, `percentUsed`, `resetsAt`) and context fill. `mergeLimits()` keeps both rows when a reading omits one (it does right after a 5h reset) and shows a window past its reset as 0% / 未开始. The engine has no limits until this session gets an API response, so the last reading is also saved to `$.store` (`limits-1`, shared by all sessions) and a new session starts from it |
 | `call` | `turn.step` hook (main loop only) | timing of the latest model call: tokens/s, duration, new vs cached input |
 | `collapsed` | strip button | whether the card is hidden |
 
-**Scanning** (`refresh`): derives `~/.claude` from `$.session.info().transcriptPath`, then reads every `projects/*/*.jsonl` and `<session>/subagents/*.jsonl` modified in the last 7 days. Reads are incremental (per-file byte offsets in module state), in <=4 MiB byte ranges cut at the last newline. Assistant entries are deduped globally by `message.id:requestId` (resumed sessions copy earlier messages) and summed into 10-minute buckets; everything else is derived from the buckets. Module state resets on every hot reload, which triggers a full rescan.
+**Scanning** (`refresh`): derives `~/.claude` from `$.session.info().transcriptPath`, then reads every `projects/*/*.jsonl` and `<session>/subagents/*.jsonl` modified in the last `HORIZON_DAYS` (30) days. Reads are incremental (per-file byte offsets in module state), in <=4 MiB byte ranges cut at the last newline. Assistant entries are deduped globally by `message.id:requestId` (resumed sessions copy earlier messages) and summed into 10-minute buckets; everything else is derived from the buckets. Module state resets on every hot reload, which triggers a full rescan.
 
 **Triggers**: `session.start` (registers `/tokens`, opens the pane, starts a 30 s `$.clock.every`), `turn.complete`, `session.measure` (limits/context only), `turn.step` (call timing).
 
@@ -58,7 +58,7 @@ Four state atoms feed two `ui.render` hooks:
 
 **Band (`AbovePrompt`)**: the strip (with the buttons) renders first so it is never pushed out of view; below it, `cardSvg()` draws the whole card as one SVG. With no `width` prop desktop stretches an Svg to the slot, so the card gets an explicit width: the band reports `e.props.bodyColumns`, measured at about 13 px per column on desktop (`COL_PX`); `cardSvg({ width, zoom })` lays the card out at that width (tiles, bars and the limit row spread to fill it). Above `CARD_BASE_W` (640) it also zooms, up to `CARD_MAX_ZOOM`: laid out at width/zoom and drawn larger. Below `CARD_MIN_W` (480) it lays out at 480 and scales down. The Svg gets no `height` prop, so its box follows the drawn card with no blank space. Card height is `CARD_H` (times the zoom); the band has a limited height, so keep it short. The strip is one truncating line: when expanded it shows only 本会话 and 今日, and the full metrics line (tok/s, Ctx, Cache, 5h, 7d) appears when collapsed. Signal states with color, not extra text (a limit projected to run out before its reset tints its countdown red; the card's header chip carries the time), or the tail gets cut off.
 
-**Pane (`Pane`, id `daily-tokens`)**: limit cards with `ringSvg`, today's tiles, `mixSvg`, `barsSvg` (hourly and 7-day), `modelsSvg`. Limit projections (`outlook()`) extrapolate the average rate since the window started (`resetsAt` minus 5 h / 7 d).
+**Pane (`Pane`, id `daily-tokens`)**: limit cards with `ringSvg`, today's tiles, then `heatSvg` (7 days x 24 h), `trendSvg` (30 days, stacked by kind) and `rankSvg` (projects, models), laid out at the pane's `bodyColumns` width. These charts are `isInteractive` Svgs with their own tooltips (no `<title>`): each hover target `#hN` has a tooltip group `#tN` in a top layer, shown by `svg:has(#hN:hover) #tN`. A target with child shapes must be a `<g>`, or hovering a child does not hover it. Tooltip markup is styled by CSS class to stay small: an Svg source is capped at 131072 characters, and the heat map can carry 168 tooltips. Limit projections (`outlook()`) extrapolate the average rate since the window started (`resetsAt` minus 5 h / 7 d).
 
 ## Tests
 

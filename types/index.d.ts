@@ -19,15 +19,28 @@ export type ModelRow = {
   isPriced: boolean
 }
 
-export type HourRow = {
+export type HeatCell = {
   tokens: number
   cost: number
+  requests: number
 }
 
 export type DayRow = {
   date: string
   tokens: number
   cost: number
+  requests: number
+  t: TokenCounts
+  c: CostParts
+}
+
+export type ProjectRow = {
+  name: string
+  tokens: number
+  cost: number
+  todayCost: number
+  requests: number
+  sessions: number
 }
 
 export type WindowSpend = {
@@ -50,9 +63,18 @@ export type Stats = {
   updatedAt: number
   tokens: TokenCounts
   cost: CostParts
-  hours: HourRow[]
+  /** Oldest first; the last is today. */
   days: DayRow[]
+  /** Today's models. */
   models: ModelRow[]
+  /** The last 7 days' models. */
+  models7: ModelRow[]
+  /** The last 7 days' projects (by working folder). */
+  projects: ProjectRow[]
+  /** Dates of the heat rows, oldest first; the last is today. */
+  heatDays: string[]
+  /** heat[day][hour] for the last 7 days. */
+  heat: HeatCell[][]
   sessionTokens: number
   sessionCost: number
   sessionCalls: number

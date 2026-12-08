@@ -16,7 +16,7 @@ const DAY = 24 * HOUR
 const SPAN: Record<string, number> = { five_hour: 5 * HOUR, seven_day: 7 * DAY }
 const LIMIT_NAME: Record<string, string> = { five_hour: '5 小时额度', seven_day: '每周额度', spend_limit: '消费额度' }
 
-const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-2' })
+const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-3' })
 const live = atom({ plugin: 'daily-tokens', key: 'live' } as const, null, { shape: 'live-1' })
 const call = atom({ plugin: 'daily-tokens', key: 'call' } as const, null, { shape: 'call-1' })
 const collapsed = atom({ plugin: 'daily-tokens', key: 'collapsed' } as const, false)
@@ -48,13 +48,18 @@ function priceOf(model: string): { p: [number, number, number]; isPriced: boolea
 
 // ---------------------------------------------------------------- scanning
 
+type ProjectAgg = { tokens: number; cost: number; requests: number; files: Set<string> }
+
 type Bucket = {
   t: TokenCounts
   c: CostParts
   requests: number
   models: Map<string, ModelRow>
   files: Set<string>
+  projects: Map<string, ProjectAgg>
 }
+
+const HORIZON_DAYS = 30 // the trend chart's span; the heat map and rankings use the last 7
 
 const zeroT = (): TokenCounts => ({ input: 0, cacheWrite: 0, cacheRead: 0, output: 0 })
 
@@ -80,6 +85,15 @@ function localDate(d: Date): string {
 function midnight(ms: number): number {
   const d = new Date(ms)
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+}
+
+// The working folder's last segment; else the transcript's project folder.
+function projectOf(e: any, file: string): string {
+  const cwd = typeof e?.cwd === 'string' ? e.cwd.replace(/[\\/]+$/, '') : ''
+  const name = cwd.split(/[\\/]/).pop()
+  if (name) return name
+  const m = file.match(/\/projects\/([^/]+)\//)
+  return m?.[1] ?? '?'
 }
 
 function addEntry(e: any, file: string, isThisSession: boolean, horizon: number) {
@@ -117,7 +131,7 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   const k = Math.floor(at / BUCKET) * BUCKET
   let b = state.buckets.get(k)
   if (!b) {
-    b = { t: zeroT(), c: zeroT(), requests: 0, models: new Map(), files: new Set() }
+    b = { t: zeroT(), c: zeroT(), requests: 0, models: new Map(), files: new Set(), projects: new Map() }
     state.buckets.set(k, b)
   }
   b.t.input += input
@@ -134,6 +148,13 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   m.tokens += tokens
   m.cost += cost
   b.models.set(model, m)
+  const project = projectOf(e, file)
+  const pa = b.projects.get(project) ?? { tokens: 0, cost: 0, requests: 0, files: new Set<string>() }
+  pa.tokens += tokens
+  pa.cost += cost
+  pa.requests += 1
+  pa.files.add(file.replace(/\/subagents\/[^/]+$/, ''))
+  b.projects.set(project, pa)
   if (isThisSession) {
     state.sessionTokens += tokens
     state.sessionCost += cost
@@ -198,29 +219,71 @@ function spendSince(start: number): WindowSpend {
   return w
 }
 
+const WEEK = '日一二三四五六'
+const dayLabel = (date: string) => `${date.slice(5).replace('-', '/')} 周${WEEK[new Date(`${date}T12:00:00`).getDay()]}`
+
+function addModels(into: Map<string, ModelRow>, b: Bucket) {
+  for (const m of b.models.values()) {
+    const r = into.get(m.model) ?? { model: m.model, tokens: 0, cost: 0, isPriced: m.isPriced }
+    r.tokens += m.tokens
+    r.cost += m.cost
+    into.set(m.model, r)
+  }
+}
+
 function snapshot(lv: Live | null, error: string | null): Stats {
   const now = Date.now()
   const today0 = midnight(now)
+  const week0 = midnight(now - 6 * DAY)
   const tokens = zeroT()
   const cost = zeroT()
-  const hours = Array.from({ length: 24 }, () => ({ tokens: 0, cost: 0 }))
   const models = new Map<string, ModelRow>()
+  const models7 = new Map<string, ModelRow>()
+  const projects = new Map<string, { tokens: number; cost: number; todayCost: number; requests: number; files: Set<string> }>()
   const files = new Set<string>()
   let requests = 0
+
   const days: DayRow[] = []
-  const day0 = midnight(now - 6 * DAY)
-  for (let i = 0; i < 7; i++) {
-    const start = midnight(day0 + i * DAY + 2 * HOUR)
-    days.push({ date: localDate(new Date(start)), tokens: 0, cost: 0 })
+  for (let i = HORIZON_DAYS - 1; i >= 0; i--) {
+    days.push({ date: localDate(new Date(midnight(now - i * DAY))), tokens: 0, cost: 0, requests: 0, t: zeroT(), c: zeroT() })
   }
+  const dayIndex = new Map(days.map((d, i) => [d.date, i]))
+  const heatDays = days.slice(-7).map(d => d.date)
+  const heat = heatDays.map(() => Array.from({ length: 24 }, () => ({ tokens: 0, cost: 0, requests: 0 })))
 
   for (const [k, b] of state.buckets) {
-    const bt = b.t.input + b.t.cacheWrite + b.t.cacheRead + b.t.output
-    const bc = b.c.input + b.c.cacheWrite + b.c.cacheRead + b.c.output
-    const day = days.find(d => d.date === localDate(new Date(k)))
-    if (day) {
-      day.tokens += bt
-      day.cost += bc
+    const bt = totalOf(b.t)
+    const bc = totalOf(b.c)
+    const date = localDate(new Date(k))
+    const di = dayIndex.get(date)
+    if (di !== undefined) {
+      const d = days[di]!
+      d.tokens += bt
+      d.cost += bc
+      d.requests += b.requests
+      for (const kind of KINDS) {
+        d.t[kind] += b.t[kind]
+        d.c[kind] += b.c[kind]
+      }
+      const hi = di - (days.length - 7)
+      if (hi >= 0) {
+        const cell = heat[hi]![new Date(k).getHours()]!
+        cell.tokens += bt
+        cell.cost += bc
+        cell.requests += b.requests
+      }
+    }
+    if (k >= week0) {
+      addModels(models7, b)
+      for (const [name, pa] of b.projects) {
+        const r = projects.get(name) ?? { tokens: 0, cost: 0, todayCost: 0, requests: 0, files: new Set<string>() }
+        r.tokens += pa.tokens
+        r.cost += pa.cost
+        if (k >= today0) r.todayCost += pa.cost
+        r.requests += pa.requests
+        for (const f of pa.files) r.files.add(f)
+        projects.set(name, r)
+      }
     }
     if (k < today0) continue
     for (const kind of KINDS) {
@@ -228,16 +291,8 @@ function snapshot(lv: Live | null, error: string | null): Stats {
       cost[kind] += b.c[kind]
     }
     requests += b.requests
-    const h = hours[new Date(k).getHours()]!
-    h.tokens += bt
-    h.cost += bc
     for (const f of b.files) files.add(f)
-    for (const m of b.models.values()) {
-      const r = models.get(m.model) ?? { model: m.model, tokens: 0, cost: 0, isPriced: m.isPriced }
-      r.tokens += m.tokens
-      r.cost += m.cost
-      models.set(m.model, r)
-    }
+    addModels(models, b)
   }
 
   const l5 = lv?.limits.find(l => l.kind === 'five_hour')
@@ -247,9 +302,12 @@ function snapshot(lv: Live | null, error: string | null): Stats {
     updatedAt: now,
     tokens,
     cost,
-    hours,
     days,
     models: [...models.values()].sort((x, y) => y.cost - x.cost),
+    models7: [...models7.values()].sort((x, y) => y.cost - x.cost),
+    projects: [...projects].map(([name, r]) => ({ name, tokens: r.tokens, cost: r.cost, todayCost: r.todayCost, requests: r.requests, sessions: r.files.size })).sort((x, y) => y.cost - x.cost),
+    heatDays,
+    heat,
     sessionTokens: state.sessionTokens,
     sessionCost: state.sessionCost,
     sessionCalls: state.sessionCalls,
@@ -338,7 +396,7 @@ async function refresh($: EngineInterface): Promise<void> {
   const lv = await refreshLive($)
   try {
     const now = Date.now()
-    const horizon = midnight(now - 7 * DAY)
+    const horizon = midnight(now - (HORIZON_DAYS - 1) * DAY)
     for (const k of [...state.buckets.keys()]) if (k < horizon) state.buckets.delete(k)
 
     const { transcriptPath } = await $.session.info()
@@ -473,68 +531,13 @@ function ringSvg(pct: number, projected: number | null, label: string): string {
   let s = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" font-family="system-ui,sans-serif">`
   s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${MUTED}" stroke-opacity="0.18" stroke-width="11"/>`
   if (proj > used) {
-    s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${levelColor(projected ?? 0)}" stroke-opacity="0.28" stroke-width="11" stroke-dasharray="${(proj * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"><title>按平均速度，重置时约 ${Math.round(projected ?? 0)}%</title></circle>`
+    s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${levelColor(projected ?? 0)}" stroke-opacity="0.28" stroke-width="11" stroke-dasharray="${(proj * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"></circle>`
   }
-  s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${col}" stroke-width="11" stroke-linecap="round" stroke-dasharray="${Math.max(0.01, used * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"><title>${label} 已用 ${pct}%</title></circle>`
+  s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${col}" stroke-width="11" stroke-linecap="round" stroke-dasharray="${Math.max(0.01, used * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"></circle>`
   s += `<text x="60" y="64" text-anchor="middle" font-size="24" font-weight="700" fill="${col}">${Math.round(pct)}%</text>`
   s += `<text x="60" y="82" text-anchor="middle" font-size="10" fill="${MUTED}">已用</text>`
   return s + '</svg>'
 }
-
-// Two stacked bars: share of tokens and share of cost by kind.
-function mixSvg(s: Stats): string {
-  const W = 560, barH = 18, x0 = 64
-  const rows: [string, TokenCounts | CostParts, (v: number) => string][] = [
-    ['Tokens', s.tokens, fmtTokens],
-    ['费用', s.cost, fmtUsd],
-  ]
-  let out = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} 72" width="100%" font-family="system-ui,sans-serif" font-size="11">`
-  rows.forEach(([label, v, f], i) => {
-    const y = 8 + i * 34
-    const total = totalOf(v) || 1
-    out += `<text x="0" y="${y + 13}" fill="${MUTED}">${label}</text>`
-    let x = x0
-    const w = W - x0
-    for (const k of KINDS) {
-      const bw = (v[k] / total) * w
-      if (bw <= 0) continue
-      const pct = Math.round((v[k] / total) * 100)
-      out += `<rect x="${x.toFixed(1)}" y="${y}" width="${Math.max(bw - 1.5, 0.5).toFixed(1)}" height="${barH}" rx="3" fill="${COLORS[k]}"><title>${LABELS[k]} ${f(v[k])} (${pct}%)</title></rect>`
-      if (bw > 54) out += `<text x="${(x + 6).toFixed(1)}" y="${y + 13}" fill="#fff" font-weight="600">${pct}%</text>`
-      x += bw
-    }
-  })
-  return out + '</svg>'
-}
-
-// Bars with labels under them; the highlighted index drawn in the accent.
-function barsSvg(values: { v: number; label: string; tip: string }[], hi: number, peakLabel: string): string {
-  const W = 560, H = 150, top = 16, bottom = 22
-  const max = Math.max(...values.map(x => x.v), 1e-9)
-  const slot = W / values.length
-  const plotH = H - top - bottom
-  const pad = Math.min(8, slot * 0.18)
-  let out = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" font-family="system-ui,sans-serif" font-size="10">`
-  out += `<line x1="0" y1="${H - bottom}" x2="${W}" y2="${H - bottom}" stroke="${MUTED}" stroke-opacity="0.35"/>`
-  out += `<text x="${W}" y="10" text-anchor="end" fill="${MUTED}">${peakLabel}</text>`
-  const every = values.length > 12 ? 3 : 1
-  values.forEach((x, i) => {
-    const bh = (x.v / max) * plotH
-    const bx = i * slot + pad / 2
-    const bw = slot - pad
-    const isHi = i === hi
-    if (x.v > 0) {
-      out += `<rect x="${bx.toFixed(1)}" y="${(H - bottom - bh).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(bh, 1.5).toFixed(1)}" rx="2" fill="${isHi ? ACCENT : '#6B8AFD'}" fill-opacity="${isHi ? 1 : 0.85}"><title>${x.tip}</title></rect>`
-    } else {
-      out += `<rect x="${bx.toFixed(1)}" y="${H - bottom - 1.5}" width="${bw.toFixed(1)}" height="1.5" rx="1" fill="${MUTED}" fill-opacity="0.25"/>`
-    }
-    if (i % every === 0 || isHi) {
-      out += `<text x="${(bx + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="${isHi ? ACCENT : MUTED}"${isHi ? ' font-weight="700"' : ''}>${x.label}</text>`
-    }
-  })
-  return out + '</svg>'
-}
-
 
 // The dense "latest call" card, drawn as one picture so it lays out exactly.
 type CardData = { s: Stats | null; lv: Live | null; c: Call | null; now: number; width: number; zoom?: number }
@@ -645,22 +648,227 @@ function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
 const esc = (x: string) => x.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
 
-// One row per model: name, share bar, tokens, cost.
-function modelsSvg(s: Stats): string {
-  const W = 560, rowH = 26
-  const H = s.models.length * rowH + 4
-  const total = Math.max(1e-9, totalOf(s.cost))
-  let g = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" font-family="system-ui,sans-serif" font-size="12">`
-  s.models.forEach((m, i) => {
-    const y = i * rowH + 17
-    const share = m.cost / total
-    g += `<text x="0" y="${y}" fill="${MUTED}" font-family="ui-monospace,Consolas,monospace">${esc(m.model.replace(/^claude-/, ''))}${m.isPriced ? '' : ' *'}</text>`
-    g += `<rect x="190" y="${y - 7}" width="200" height="6" rx="3" fill="${MUTED}" fill-opacity="0.2"/>`
-    g += `<rect x="190" y="${y - 7}" width="${Math.max(2, 200 * share).toFixed(1)}" height="6" rx="3" fill="${ACCENT}"><title>${Math.round(share * 100)}%</title></rect>`
-    g += `<text x="470" y="${y}" text-anchor="end" fill="${MUTED}">${fmtTokens(m.tokens)}</text>`
-    g += `<text x="${W}" y="${y}" text-anchor="end" fill="#10B981" font-weight="700">${fmtUsd(m.cost)}</text>`
+// ---------------------------------------------------------------- pane charts
+//
+// Each chart is an interactive Svg (a script-less sandboxed frame where CSS
+// :hover works). Tooltips are drawn by the chart itself: every hover target
+// `#hN` has a tooltip group `#tN` in a top layer, shown by
+// `svg:has(#hN:hover) #tN`, so a tooltip is never painted under later shapes.
+
+const FONT = "system-ui,-apple-system,'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif"
+const T_FG = '#ECECEC', T_DIM = '#9A9A9A', T_LINE = '#343434'
+
+type TipRow = { label: string; value: string; color?: string }
+// `side`: beside the target (left of it in the right half) instead of above/below.
+type Tip = { x: number; top: number; bottom: number; title: string; rows: TipRow[]; note?: string; side?: number }
+
+const textW = (str: string, px: number) => [...str].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? px : px * 0.58), 0)
+
+// Tooltip markup is styled by class so each one stays small: the heat map has
+// up to 168 of them and an Svg source may be at most 131072 characters.
+const TIP_CSS =
+  `.hv{cursor:default}.tp{opacity:0;pointer-events:none;transition:opacity .12s ease}` +
+  `.tb{fill:#151515;fill-opacity:.97;stroke:#3F3F3F;filter:url(#sh)}` +
+  `.tt{font-size:12.5px;font-weight:700;fill:${T_FG}}.tl{font-size:11.5px;fill:${T_DIM}}` +
+  `.tv{font-size:12px;font-weight:600;fill:${T_FG};text-anchor:end;font-variant-numeric:tabular-nums}.tn{font-size:11px;fill:${T_DIM}}`
+
+const f1 = (n: number) => String(Math.round(n * 10) / 10)
+
+function tipLayer(tips: Tip[], W: number, H: number): { css: string; layer: string } {
+  let css = TIP_CSS
+  let layer = ''
+  tips.forEach((tip, i) => {
+    css += `svg:has(#h${i}:hover) #t${i}{opacity:1}`
+    const dots = tip.rows.some(r => r.color)
+    const lx = dots ? 26 : 12
+    const rowW = Math.max(0, ...tip.rows.map(r => textW(r.label, 11.5) + 18 + textW(r.value, 12))) + lx - 12
+    const w = Math.ceil(Math.max(textW(tip.title, 12.5), rowW, tip.note ? textW(tip.note, 11) : 0) + 24)
+    const h = 30 + tip.rows.length * 19 + (tip.note ? 18 : 0)
+    let x: number, y: number
+    if (tip.side !== undefined) {
+      x = tip.x > W / 2 ? tip.x - tip.side - 10 - w : tip.x + tip.side + 10
+      y = (tip.top + tip.bottom) / 2 - h / 2
+    } else {
+      x = tip.x - w / 2
+      y = tip.top - h - 8
+      if (y < 4) y = tip.bottom + 8
+    }
+    x = Math.max(4, Math.min(W - w - 4, x))
+    y = Math.max(4, Math.min(H - h - 4, y))
+    let g = `<g id="t${i}" class="tp" transform="translate(${f1(x)} ${f1(y)})"><rect class="tb" width="${w}" height="${h}" rx="9"/>`
+    g += `<text class="tt" x="12" y="20">${esc(tip.title)}</text>`
+    g += `<text class="tl">${tip.rows.map((r, j) => `<tspan x="${lx}" y="${40 + j * 19}">${esc(r.label)}</tspan>`).join('')}</text>`
+    g += `<text class="tv">${tip.rows.map((r, j) => `<tspan x="${w - 12}" y="${40 + j * 19}">${esc(r.value)}</tspan>`).join('')}</text>`
+    if (dots) tip.rows.forEach((r, j) => { if (r.color) g += `<rect x="12" y="${31.5 + j * 19}" width="8" height="8" rx="2" fill="${r.color}"/>` })
+    if (tip.note) g += `<text class="tn" x="12" y="${h - 9}">${esc(tip.note)}</text>`
+    layer += g + '</g>'
   })
-  return g + '</svg>'
+  return { css, layer }
+}
+
+function chartSvg(W: number, H: number, body: string, tips: Tip[], extraCss = ''): string {
+  const { css, layer } = tipLayer(tips, W, H)
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="${FONT}" font-size="11" fill="${T_FG}">` +
+    `<defs><filter id="sh" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000" flood-opacity="0.5"/></filter></defs>` +
+    `<style>${css}${extraCss}</style>` +
+    body + layer + '</svg>'
+  )
+}
+
+const HEAT = ['#262626', '#4A2C20', '#7A3B23', '#B4532F', '#E07A52', '#FFB089']
+
+// Tokens by hour for the last 7 days: rows are days (today last), columns hours.
+function heatSvg(s: Stats, W: number, now: number): string {
+  const labelW = 70, totalW = 64, top = 18
+  const gap = 3
+  const cellW = (W - labelW - totalW - gap * 23) / 24
+  const cellH = Math.max(16, Math.min(26, cellW * 0.8))
+  const rows = s.heat.length
+  const gridH = rows * cellH + (rows - 1) * gap
+  const H = Math.round(top + gridH + 40)
+  const max = Math.max(1, ...s.heat.flat().map(c => c.tokens))
+  const nowHour = new Date(now).getHours()
+  let body = ''
+  const tips: Tip[] = []
+  for (let h = 0; h < 24; h += 3) {
+    body += `<text x="${(labelW + h * (cellW + gap) + cellW / 2).toFixed(1)}" y="11" text-anchor="middle" fill="${T_DIM}">${h}</text>`
+  }
+  s.heat.forEach((row, d) => {
+    const y = top + d * (cellH + gap)
+    const date = s.heatDays[d]!
+    const isToday = d === rows - 1
+    const dayTokens = row.reduce((n, c) => n + c.tokens, 0)
+    const dayCost = row.reduce((n, c) => n + c.cost, 0)
+    body += `<text x="0" y="${(y + cellH / 2 + 4).toFixed(1)}" fill="${isToday ? ACCENT : T_DIM}"${isToday ? ' font-weight="700"' : ''}>${esc(dayLabel(date))}</text>`
+    body += `<text x="${W}" y="${(y + cellH / 2 + 4).toFixed(1)}" text-anchor="end" fill="${dayCost > 0 ? T_FG : T_DIM}" style="font-variant-numeric:tabular-nums">${dayCost > 0 ? fmtUsd(dayCost) : '—'}</text>`
+    row.forEach((c, h) => {
+      const x = labelW + h * (cellW + gap)
+      const isFuture = isToday && h > nowHour
+      const level = c.tokens > 0 ? Math.max(1, Math.ceil(Math.sqrt(c.tokens / max) * 5)) : 0
+      const fill = HEAT[Math.min(5, level)]!
+      const attrs = `x="${f1(x)}" y="${f1(y)}" width="${f1(cellW)}" height="${f1(cellH)}" rx="3.5"`
+      if (isFuture) {
+        body += `<rect ${attrs} fill="none" stroke="#2C2C2C" stroke-dasharray="2 2"/>`
+        return
+      }
+      const isNow = isToday && h === nowHour
+      if (c.tokens > 0) {
+        const id = tips.length
+        body += `<rect id="h${id}" class="hv cell" ${attrs} fill="${fill}"${isNow ? ` stroke="${T_FG}" stroke-width="1.5"` : ''}/>`
+        tips.push({
+          x: x + cellW / 2, top: y, bottom: y + cellH, side: cellW / 2,
+          title: `${dayLabel(date)}  ${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00`,
+          rows: [
+            { label: 'Tokens', value: fmtTokens(c.tokens) },
+            { label: 'API 等值', value: `≈ ${fmtUsd(c.cost)}` },
+            { label: '请求', value: `${c.requests} 次` },
+            { label: '占当天', value: `${Math.round((c.tokens / Math.max(1, dayTokens)) * 100)}%` },
+          ],
+        })
+      } else {
+        body += `<rect ${attrs} fill="${fill}"${isNow ? ` stroke="${T_DIM}" stroke-width="1.2"` : ''}/>`
+      }
+    })
+  })
+  // legend + peak
+  const ly = top + gridH + 24
+  body += `<text x="${labelW}" y="${ly}" fill="${T_DIM}">少</text>`
+  HEAT.forEach((col, i) => (body += `<rect x="${labelW + 16 + i * 15}" y="${ly - 9}" width="11" height="11" rx="2.5" fill="${col}"/>`))
+  body += `<text x="${labelW + 16 + HEAT.length * 15 + 3}" y="${ly}" fill="${T_DIM}">多</text>`
+  let peak = { d: -1, h: -1, t: 0 }
+  s.heat.forEach((row, d) => row.forEach((c, h) => { if (c.tokens > peak.t) peak = { d, h, t: c.tokens } }))
+  if (peak.d >= 0) {
+    body += `<text x="${W}" y="${ly}" text-anchor="end" fill="${T_DIM}">峰值 ${esc(dayLabel(s.heatDays[peak.d]!))} ${String(peak.h).padStart(2, '0')}:00 · ${fmtTokens(peak.t)}</text>`
+  }
+  return chartSvg(W, H, body, tips, `.cell{transition:filter .1s}.cell:hover{filter:brightness(1.3);stroke:${T_FG};stroke-width:1.5}`)
+}
+
+// Daily API-equivalent cost for the last 30 days, stacked by kind.
+function trendSvg(s: Stats, W: number): string {
+  const left = 44, top = 14, bottom = 24, H = 190
+  const plotW = W - left, plotH = H - top - bottom
+  const n = s.days.length
+  const slot = plotW / n
+  const barW = Math.max(3, slot * 0.68)
+  const max = Math.max(1e-9, ...s.days.map(d => d.cost))
+  const nice = (v: number) => { const p = 10 ** Math.floor(Math.log10(v)); return Math.ceil(v / p) * p }
+  const yMax = nice(max)
+  let body = ''
+  const tips: Tip[] = []
+  for (const f of [0, 0.5, 1]) {
+    const y = top + plotH - f * plotH
+    body += `<line x1="${left}" x2="${W}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${T_LINE}"${f > 0 ? ' stroke-dasharray="3 3"' : ''}/>`
+    body += `<text x="${left - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="${T_DIM}">${f === 0 ? '0' : fmtUsd(yMax * f)}</text>`
+  }
+  const avg = s.days.reduce((a, d) => a + d.cost, 0) / Math.max(1, s.days.filter(d => d.cost > 0).length)
+  s.days.forEach((d, i) => {
+    const cx = left + i * slot + slot / 2
+    const isToday = i === n - 1
+    let y = top + plotH
+    for (const k of KINDS) {
+      const h = (d.c[k] / yMax) * plotH
+      if (h <= 0) continue
+      y -= h
+      body += `<rect x="${(cx - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${COLORS[k]}" fill-opacity="${isToday ? 1 : 0.82}"/>`
+    }
+    if (isToday) body += `<rect x="${(cx - barW / 2 - 2).toFixed(1)}" y="${(y - 2).toFixed(1)}" width="${(barW + 4).toFixed(1)}" height="${(top + plotH - y + 2).toFixed(1)}" rx="2" fill="none" stroke="${ACCENT}" stroke-width="1.2"/>`
+    if (i % 5 === (n - 1) % 5 || isToday) {
+      body += `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="${isToday ? ACCENT : T_DIM}"${isToday ? ' font-weight="700"' : ''}>${d.date.slice(5).replace('-', '/')}</text>`
+    }
+    const id = tips.length
+    body += `<rect id="h${id}" class="hv col" x="${(left + i * slot).toFixed(1)}" y="${top}" width="${slot.toFixed(1)}" height="${plotH}" fill="#FFFFFF" fill-opacity="0"/>`
+    tips.push({
+      x: cx, top, bottom: top + plotH, side: slot / 2,
+      title: `${dayLabel(d.date)}${isToday ? '（今天）' : ''}  ≈ ${fmtUsd(d.cost)}`,
+      rows: d.cost > 0
+        ? [
+            ...[...KINDS].reverse().map(k => ({ label: LABELS[k], value: `${fmtUsd(d.c[k])} · ${fmtTokens(d.t[k])}`, color: COLORS[k] })),
+            { label: '合计 Tokens', value: fmtTokens(d.tokens) },
+            { label: '请求', value: `${d.requests} 次` },
+          ]
+        : [{ label: '这天没有用量', value: '' }],
+      note: d.cost > 0 && avg > 0 ? `日均 ≈ ${fmtUsd(avg)} 的 ${Math.round((d.cost / avg) * 100)}%` : undefined,
+    })
+  })
+  return chartSvg(W, H, body, tips, `.col:hover{fill-opacity:0.06}`)
+}
+
+// A ranked list: name, share bar, two figures; every row has a tooltip.
+type RankRow = { name: string; mark?: string; cost: number; tokens: number; tip: Tip['rows']; note?: string }
+
+function rankSvg(rows: RankRow[], W: number, color: string): string {
+  const rowH = 30, top = 4
+  // Tall enough for the biggest tooltip, which may not leave the frame.
+  const tipH = Math.max(0, ...rows.map(r => 30 + (r.tip.length + 1) * 19 + (r.note ? 18 : 0)))
+  const H = Math.max(rowH * rows.length + top + 4, tipH + 8)
+  const total = Math.max(1e-9, rows.reduce((a, r) => a + r.cost, 0))
+  const max = Math.max(1e-9, ...rows.map(r => r.cost))
+  const nameW = Math.min(240, Math.max(130, W * 0.3))
+  const costW = 72, tokW = 64
+  const barX = nameW + 8, barW = Math.max(40, W - barX - costW - tokW - 16)
+  const maxChars = Math.floor(nameW / 7.2)
+  let body = ''
+  const tips: Tip[] = []
+  rows.forEach((r, i) => {
+    const y = top + i * rowH
+    const mid = y + rowH / 2
+    const name = r.name.length > maxChars ? r.name.slice(0, maxChars - 1) + '…' : r.name
+    // One group per row, so hovering its text or bar still hovers the row.
+    body += `<g id="h${i}" class="hv row"><rect class="bg" x="0" y="${y}" width="${W}" height="${rowH - 2}" rx="6" fill="#FFFFFF" fill-opacity="0"/>`
+    body += `<text x="8" y="${mid + 4}" font-size="12" font-family="ui-monospace,Consolas,monospace" fill="${T_FG}">${esc(name)}${r.mark ? `<tspan fill="${T_DIM}"> ${esc(r.mark)}</tspan>` : ''}</text>`
+    body += `<rect x="${barX}" y="${mid - 4}" width="${barW}" height="8" rx="4" fill="#2C2C2C"/>`
+    body += `<rect x="${barX}" y="${mid - 4}" width="${Math.max(3, (barW * r.cost) / max).toFixed(1)}" height="8" rx="4" fill="${color}"/>`
+    body += `<text x="${W - costW - 8}" y="${mid + 4}" text-anchor="end" fill="${T_DIM}" style="font-variant-numeric:tabular-nums">${fmtTokens(r.tokens)}</text>`
+    body += `<text x="${W - 8}" y="${mid + 4}" text-anchor="end" font-size="12" font-weight="700" fill="#10B981" style="font-variant-numeric:tabular-nums">${fmtUsd(r.cost)}</text></g>`
+    tips.push({
+      x: barX + Math.min(barW, (barW * r.cost) / max) / 2, top: y, bottom: y + rowH,
+      title: r.name,
+      rows: [{ label: '占比', value: `${((r.cost / total) * 100).toFixed(1)}%` }, ...r.tip],
+      note: r.note,
+    })
+  })
+  return chartSvg(W, H, body, tips, `.row:hover .bg{fill-opacity:0.06}`)
 }
 
 
@@ -669,7 +877,7 @@ function modelsSvg(s: Stats): string {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const result = await next(e)
-    await $.command.register({ name: 'tokens', description: '打开 Claude 用量面板（额度、上下文、今日与近 7 天）' })
+    await $.command.register({ name: 'tokens', description: '打开 Claude 用量面板（额度、热力图、趋势、项目与模型）' })
     void $.ui.open({ id: PANE, title: TITLE })
     void refresh($)
     $.clock.every(30_000, () => void refresh($))
@@ -857,7 +1065,7 @@ export const register: Register = on => {
           alignItems="center"
         >
           {Svg ? (
-            <Svg source={ringSvg(l.percentUsed, o.projected, name)} alt={`${name} 已用 ${l.percentUsed}%`} width={96} height={96} isInteractive />
+            <Svg source={ringSvg(l.percentUsed, o.projected, name)} alt={`${name} 已用 ${l.percentUsed}%`} width={96} height={96} />
           ) : (
             <Text color={col} bold>{miniBar(l.percentUsed, 12)} {Math.round(l.percentUsed)}%</Text>
           )}
@@ -909,7 +1117,13 @@ export const register: Register = on => {
       </Box>
     )
 
-    const ctxPct = lv?.contextPercent ?? null
+    // Charts are laid out at the pane's real width so their text stays 1:1.
+    const cols = typeof (e.props as any)?.bodyColumns === 'number' ? (e.props as any).bodyColumns : 60
+    const chartW = Math.max(360, Math.min(1400, Math.round(cols * COL_PX - 32)))
+    const days30 = s ? s.days.reduce((a, d) => a + d.cost, 0) : 0
+    const active30 = s ? s.days.filter(d => d.cost > 0).length : 0
+    const week = s ? s.days.slice(-7) : []
+    const todayModel = new Map((s?.models ?? []).map(m => [m.model, m]))
 
     return (
       <Box flexDirection="column" gap={1} padding={1}>
@@ -921,7 +1135,7 @@ export const register: Register = on => {
         )}
 
         {s === null ? (
-          <Text dimColor>正在统计近 7 天用量…（首次需要读取全部会话记录）</Text>
+          <Text dimColor>正在统计近 30 天用量…（首次需要读取全部会话记录）</Text>
         ) : (
           <Box flexDirection="column" gap={1}>
             {/* ---- today headline */}
@@ -948,71 +1162,109 @@ export const register: Register = on => {
               {KINDS.map(k => tile(k, s))}
             </Box>
 
-            {section('构成')}
+            {section('用量热力图 · 近 7 天', '按小时 · 颜色深浅 = tokens · 右侧为当天费用')}
             {Svg ? (
-              <Svg source={mixSvg(s)} alt="今日 tokens 与费用按类型的构成" isInteractive />
+              <Svg source={heatSvg(s, chartW, now)} width={chartW} alt="近 7 天每小时 tokens 热力图" isInteractive />
             ) : (
               <Box flexDirection="column">
-                {KINDS.map(k => (
-                  <Text key={`mix-${k}`} tabular>
-                    <Text color={COLORS[k]}>■</Text> {LABELS[k]} {Math.round((s.tokens[k] / Math.max(1, totalOf(s.tokens))) * 100)}% tokens ·{' '}
-                    {Math.round((s.cost[k] / Math.max(1e-9, totalOf(s.cost))) * 100)}% 费用
-                  </Text>
+                {s.heat.map((row, d) => {
+                  const max = Math.max(1, ...s.heat.flat().map(c => c.tokens))
+                  return (
+                    <Text key={`hr-${d}`} mono tabular>
+                      {dayLabel(s.heatDays[d]!)} {row.map(c => (c.tokens > 0 ? '░▒▓█'[Math.min(3, Math.floor(Math.sqrt(c.tokens / max) * 4))] : '·')).join('')}
+                    </Text>
+                  )
+                })}
+              </Box>
+            )}
+
+            {section('每日趋势 · 近 30 天', `合计 ≈ ${fmtUsd(days30)} · 活跃 ${active30} 天 · 日均 ≈ ${fmtUsd(days30 / Math.max(1, active30))}`)}
+            {Svg ? (
+              <Box flexDirection="column" gap={1}>
+                <Svg source={trendSvg(s, chartW)} width={chartW} alt="近 30 天每日 API 等值费用，按类型堆叠" isInteractive />
+                <Text size="caption" dimColor>
+                  {KINDS.map(k => (
+                    <Text key={`lg-${k}`}>
+                      <Text color={COLORS[k]}>■</Text> {LABELS[k]}{'   '}
+                    </Text>
+                  ))}
+                </Text>
+              </Box>
+            ) : (
+              <Box flexDirection="column">
+                {week.map(d => (
+                  <Text key={`d-${d.date}`} tabular>{dayLabel(d.date)}  {fmtUsd(d.cost).padStart(8)}  {fmtTokens(d.tokens)}</Text>
                 ))}
               </Box>
             )}
 
-            {section('今日每小时费用')}
-            {Svg ? (
-              <Svg
-                source={barsSvg(
-                  s.hours.map((h, i) => ({ v: h.cost, label: String(i), tip: `${String(i).padStart(2, '0')}:00  ${fmtUsd(h.cost)} · ${fmtTokens(h.tokens)} tokens` })),
-                  new Date(now).getHours(),
-                  `峰值 ${fmtUsd(Math.max(...s.hours.map(h => h.cost)))}/小时`,
-                )}
-                alt="今日每小时 API 等值费用柱状图"
-                isInteractive
-              />
-            ) : (
-              <Text mono>{s.hours.map(h => ' ▁▂▃▄▅▆▇█'[Math.min(8, Math.ceil((h.cost / Math.max(1e-9, ...s.hours.map(x => x.cost))) * 8))]).join('')}</Text>
-            )}
-
-            {section('近 7 天', `合计 ≈ ${fmtUsd(s.days.reduce((a, d) => a + d.cost, 0))} · ${fmtTokens(s.days.reduce((a, d) => a + d.tokens, 0))}`)}
-            {Svg ? (
-              <Svg
-                source={barsSvg(
-                  s.days.map(d => ({
-                    v: d.cost,
-                    label: `${d.date.slice(5)} 周${'日一二三四五六'[new Date(`${d.date}T12:00:00`).getDay()]}`,
-                    tip: `${d.date}  ${fmtUsd(d.cost)} · ${fmtTokens(d.tokens)} tokens`,
-                  })),
-                  6,
-                  `日均 ≈ ${fmtUsd(s.days.reduce((a, d) => a + d.cost, 0) / 7)}`,
-                )}
-                alt="近 7 天每日 API 等值费用柱状图"
-                isInteractive
-              />
-            ) : (
-              <Box flexDirection="column">
-                {s.days.map(d => (
-                  <Text key={`d-${d.date}`} tabular>{d.date.slice(5)}  {fmtUsd(d.cost).padStart(8)}  {fmtTokens(d.tokens)}</Text>
-                ))}
-              </Box>
-            )}
-
-            {section('今日按模型')}
-            {s.models.length === 0 ? (
-              <Text dimColor>今天还没有用量。</Text>
+            {section('项目排行 · 近 7 天', `${s.projects.length} 个项目`)}
+            {s.projects.length === 0 ? (
+              <Text dimColor>近 7 天还没有用量。</Text>
             ) : Svg ? (
-              <Svg source={modelsSvg(s)} alt="今日各模型的 tokens 与 API 等值费用" isInteractive />
+              <Svg
+                source={rankSvg(
+                  s.projects.slice(0, 10).map(p => ({
+                    name: p.name,
+                    cost: p.cost,
+                    tokens: p.tokens,
+                    tip: [
+                      { label: 'API 等值', value: `≈ ${fmtUsd(p.cost)}` },
+                      { label: '今天', value: p.todayCost > 0 ? `≈ ${fmtUsd(p.todayCost)}` : '—' },
+                      { label: 'Tokens', value: fmtTokens(p.tokens) },
+                      { label: '请求', value: `${p.requests} 次` },
+                      { label: '会话', value: `${p.sessions} 个` },
+                    ],
+                  })),
+                  chartW,
+                  ACCENT,
+                )}
+                width={chartW}
+                alt="近 7 天各项目的 API 等值费用排行"
+                isInteractive
+              />
             ) : (
               <Box flexDirection="column">
-                {s.models.map(m => (
+                {s.projects.slice(0, 10).map(p => (
+                  <Box key={`p-${p.name}`} flexDirection="row" justifyContent="space-between">
+                    <Text mono>{p.name}</Text>
+                    <Text tabular>{fmtTokens(p.tokens)} · <Text color="#10B981" bold>{fmtUsd(p.cost)}</Text></Text>
+                  </Box>
+                ))}
+              </Box>
+            )}
+
+            {section('模型 · 近 7 天')}
+            {s.models7.length === 0 ? (
+              <Text dimColor>近 7 天还没有用量。</Text>
+            ) : Svg ? (
+              <Svg
+                source={rankSvg(
+                  s.models7.map(m => ({
+                    name: m.model.replace(/^claude-/, ''),
+                    mark: m.isPriced ? undefined : '*',
+                    cost: m.cost,
+                    tokens: m.tokens,
+                    tip: [
+                      { label: 'API 等值', value: `≈ ${fmtUsd(m.cost)}` },
+                      { label: '今天', value: todayModel.get(m.model) ? `≈ ${fmtUsd(todayModel.get(m.model)!.cost)}` : '—' },
+                      { label: 'Tokens', value: fmtTokens(m.tokens) },
+                    ],
+                    note: m.isPriced ? undefined : '未知模型，按 Opus 5.5 标价估算',
+                  })),
+                  chartW,
+                  '#6B8AFD',
+                )}
+                width={chartW}
+                alt="近 7 天各模型的 API 等值费用"
+                isInteractive
+              />
+            ) : (
+              <Box flexDirection="column">
+                {s.models7.map(m => (
                   <Box key={`m-${m.model}`} flexDirection="row" justifyContent="space-between">
                     <Text mono>{m.model}{m.isPriced ? '' : ' *'}</Text>
-                    <Text tabular>
-                      {fmtTokens(m.tokens)} · <Text color="#10B981" bold>{fmtUsd(m.cost)}</Text>
-                    </Text>
+                    <Text tabular>{fmtTokens(m.tokens)} · <Text color="#10B981" bold>{fmtUsd(m.cost)}</Text></Text>
                   </Box>
                 ))}
               </Box>
@@ -1021,7 +1273,7 @@ export const register: Register = on => {
             <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1}>
               <Text size="caption" dimColor>
                 {fmtClock(s.updatedAt)} 更新 · 费用按 Anthropic API 标价估算，不是订阅实际扣费
-                {s.models.some(m => !m.isPriced) ? ' · * 未知模型按 Opus 5.5 计' : ''}
+                {s.models7.some(m => !m.isPriced) ? ' · * 未知模型按 Opus 5.5 计' : ''}
               </Text>
               <Button key="refresh" label="刷新" onPress={() => refresh($)} />
             </Box>

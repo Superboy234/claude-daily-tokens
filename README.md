@@ -4,9 +4,9 @@ A Claude Code mod that shows your usage at a glance, right above the prompt:
 
 - **5-hour and weekly limits**: the percentages and reset times Claude Code itself reports, a countdown, and a warning when the current pace would run a window out before it resets.
 - **Latest call**: output speed (tokens/s), end-to-end time, context window fill, and cache hit rate for the call and the session.
-- **Today and the last 7 days**: token usage across every local session (subagents included), priced at Anthropic's API list prices as an "API-equivalent" estimate. This is not what a subscription is charged.
+- **Today and the last 30 days**: token usage across every local session (subagents included), priced at Anthropic's API list prices as an "API-equivalent" estimate. This is not what a subscription is charged.
 
-The band above the prompt has a card plus a one-line status strip (**收起** collapses it to the strip). **详情** opens a side pane with limit gauges, today's mix and hourly cost, a 7-day chart and a per-model breakdown. `/tokens` opens the pane too. The UI text is in Chinese.
+The band above the prompt has a card plus a one-line status strip (**收起** collapses it to the strip). **详情** opens a side pane with limit gauges, today's totals, a 7-day by hour token heat map, a 30-day cost trend stacked by token kind, and 7-day rankings by project and by model. Hover any cell, bar or row for details. `/tokens` opens the pane too. The UI text is in Chinese.
 
 Limits appear only on a Claude subscription, after the first reply in a session.
 

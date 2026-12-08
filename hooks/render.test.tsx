@@ -1,17 +1,30 @@
 import { expect, test } from 'claude-code/testing'
 
-const hours = Array.from({ length: 24 }, (_, i) => ({ tokens: i * 1000, cost: i * 0.1 }))
+const T = { input: 100, cacheWrite: 2000, cacheRead: 30000, output: 400 }
+const Cst = { input: 0.01, cacheWrite: 0.02, cacheRead: 0.03, output: 0.04 }
+const day = (i: number) => new Date(Date.UTC(2026, 10, 8 + i)).toISOString().slice(0, 10)
+const days = Array.from({ length: 30 }, (_, i) => ({ date: day(i), tokens: i * 1e6, cost: i, requests: i * 3, t: T, c: Cst }))
+const heat = Array.from({ length: 7 }, (_, d) => Array.from({ length: 24 }, (_, h) => ({ tokens: (d + 1) * h * 1000, cost: h * 0.01, requests: h })))
 const S = {
   date: '2026-12-06',
   updatedAt: 0,
   tokens: { input: 1200, cacheWrite: 45000, cacheRead: 720000, output: 5600 },
   cost: { input: 0.01, cacheWrite: 0.36, cacheRead: 0.14, output: 0.11 },
-  hours,
   models: [
     { model: 'claude-opus-5-5', tokens: 700000, cost: 0.55, isPriced: true },
     { model: 'mystery-model', tokens: 71800, cost: 0.07, isPriced: false },
   ],
-  days: Array.from({ length: 7 }, (_, i) => ({ date: `2026-12-0${i}`, tokens: i * 1e6, cost: i })),
+  models7: [
+    { model: 'claude-opus-5-5', tokens: 7000000, cost: 5.5, isPriced: true },
+    { model: 'mystery-model', tokens: 718000, cost: 0.7, isPriced: false },
+  ],
+  projects: [
+    { name: 'claude-daily-tokens', tokens: 5e6, cost: 4, todayCost: 0.5, requests: 80, sessions: 3 },
+    { name: 'other', tokens: 1e6, cost: 1, todayCost: 0, requests: 9, sessions: 1 },
+  ],
+  days,
+  heatDays: days.slice(-7).map(d => d.date),
+  heat,
   sessionTokens: 500000,
   sessionCost: 0.4,
   sessionCalls: 1749,
@@ -41,7 +54,7 @@ const C = {
   newTokens: 2665, cachedTokens: 294846, stepHit: 99.1, turnMs: 8160, turns: 118,
 }
 const VALUES: Record<string, unknown> = {
-  stats: { shape: 'stats-2', value: S },
+  stats: { shape: 'stats-3', value: S },
   live: { shape: 'live-1', value: L },
   call: { shape: 'call-1', value: C },
   collapsed: false,
@@ -69,6 +82,10 @@ test('the pane draws the details on every surface', async ($, on) => {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /订阅额度/ }))?.text).toBe('订阅额度')
     expect((await ui.find({ type: 'Text', text: /42 次请求/ }))?.text).toContain('42 次请求')
+    for (const title of ['用量热力图 · 近 7 天', '每日趋势 · 近 30 天', '项目排行 · 近 7 天', '模型 · 近 7 天']) {
+      expect((await ui.find({ type: 'Text', text: title }))?.text).toBe(title)
+    }
+    if (surface === 'terminal') expect((await ui.find({ type: 'Text', text: /claude-daily-tokens/ }))?.text).toBe('claude-daily-tokens')
     await ui.unmount()
   }
 })
