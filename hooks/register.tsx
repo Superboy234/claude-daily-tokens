@@ -711,11 +711,15 @@ const textW = (str: string, px: number) => [...str].reduce((n, ch) => n + (ch.ch
 
 // Tooltip markup is styled by class so each one stays small: the heat map has
 // up to 168 of them and an Svg source may be at most 131072 characters.
+// Tooltip type sizes and spacing; tipHeight() is what a chart must leave room for.
+const TIP = { title: 15, label: 13.5, value: 14, note: 12.5, row: 22, pad: 14 }
+const tipHeight = (rows: number, note: boolean) => 36 + rows * TIP.row + (note ? 20 : 0)
+
 const TIP_CSS =
   `.hv{cursor:default}.tp{opacity:0;pointer-events:none;transition:opacity .12s ease}` +
   `.tb{fill:#151515;fill-opacity:.97;stroke:#3F3F3F;filter:url(#sh)}` +
-  `.tt{font-size:12.5px;font-weight:700;fill:${T_FG}}.tl{font-size:11.5px;fill:${T_DIM}}` +
-  `.tv{font-size:12px;font-weight:600;fill:${T_FG};text-anchor:end;font-variant-numeric:tabular-nums}.tn{font-size:11px;fill:${T_DIM}}`
+  `.tt{font-size:${TIP.title}px;font-weight:700;fill:${T_FG}}.tl{font-size:${TIP.label}px;fill:${T_DIM}}` +
+  `.tv{font-size:${TIP.value}px;font-weight:600;fill:${T_FG};text-anchor:end;font-variant-numeric:tabular-nums}.tn{font-size:${TIP.note}px;fill:${T_DIM}}`
 
 const f1 = (n: number) => String(Math.round(n * 10) / 10)
 
@@ -725,10 +729,11 @@ function tipLayer(tips: Tip[], W: number, H: number): { css: string; layer: stri
   tips.forEach((tip, i) => {
     css += `svg:has(#h${i}:hover) #t${i}{opacity:1}`
     const dots = tip.rows.some(r => r.color)
-    const lx = dots ? 26 : 12
-    const rowW = Math.max(0, ...tip.rows.map(r => textW(r.label, 11.5) + 18 + textW(r.value, 12))) + lx - 12
-    const w = Math.ceil(Math.max(textW(tip.title, 12.5), rowW, tip.note ? textW(tip.note, 11) : 0) + 24)
-    const h = 30 + tip.rows.length * 19 + (tip.note ? 18 : 0)
+    const P = TIP.pad
+    const lx = dots ? P + 16 : P
+    const rowW = Math.max(0, ...tip.rows.map(r => textW(r.label, TIP.label) + 22 + textW(r.value, TIP.value))) + lx - P
+    const w = Math.ceil(Math.max(textW(tip.title, TIP.title), rowW, tip.note ? textW(tip.note, TIP.note) : 0) + P * 2)
+    const h = tipHeight(tip.rows.length, !!tip.note)
     let x: number, y: number
     if (tip.side !== undefined) {
       x = tip.x > W / 2 ? tip.x - tip.side - 10 - w : tip.x + tip.side + 10
@@ -740,21 +745,43 @@ function tipLayer(tips: Tip[], W: number, H: number): { css: string; layer: stri
     }
     x = Math.max(4, Math.min(W - w - 4, x))
     y = Math.max(4, Math.min(H - h - 4, y))
-    let g = `<g id="t${i}" class="tp" transform="translate(${f1(x)} ${f1(y)})"><rect class="tb" width="${w}" height="${h}" rx="9"/>`
-    g += `<text class="tt" x="12" y="20">${esc(tip.title)}</text>`
-    g += `<text class="tl">${tip.rows.map((r, j) => `<tspan x="${lx}" y="${40 + j * 19}">${esc(r.label)}</tspan>`).join('')}</text>`
-    g += `<text class="tv">${tip.rows.map((r, j) => `<tspan x="${w - 12}" y="${40 + j * 19}">${esc(r.value)}</tspan>`).join('')}</text>`
-    if (dots) tip.rows.forEach((r, j) => { if (r.color) g += `<rect x="12" y="${31.5 + j * 19}" width="8" height="8" rx="2" fill="${r.color}"/>` })
-    if (tip.note) g += `<text class="tn" x="12" y="${h - 9}">${esc(tip.note)}</text>`
+    const rowY = (j: number) => 46 + j * TIP.row
+    let g = `<g id="t${i}" class="tp" transform="translate(${f1(x)} ${f1(y)})"><rect class="tb" width="${w}" height="${h}" rx="10"/>`
+    g += `<text class="tt" x="${P}" y="24">${esc(tip.title)}</text>`
+    g += `<text class="tl">${tip.rows.map((r, j) => `<tspan x="${lx}" y="${rowY(j)}">${esc(r.label)}</tspan>`).join('')}</text>`
+    g += `<text class="tv">${tip.rows.map((r, j) => `<tspan x="${w - P}" y="${rowY(j)}">${esc(r.value)}</tspan>`).join('')}</text>`
+    if (dots) tip.rows.forEach((r, j) => { if (r.color) g += `<rect x="${P}" y="${rowY(j) - 10}" width="10" height="10" rx="2.5" fill="${r.color}"/>` })
+    if (tip.note) g += `<text class="tn" x="${P}" y="${h - 11}">${esc(tip.note)}</text>`
     layer += g + '</g>'
   })
   return { css, layer }
 }
 
+// Charts are laid out at width / zoom and drawn zoom times larger, so a wide
+// pane gets bigger type and marks rather than longer, thinner ones. The desktop
+// pane shrinks an Svg drawn taller than about 230 px to fit (keeping its
+// aspect), so the zoom stops where a chart would pass SVG_MAX_H.
+const CHART_BASE_W = 440
+const CHART_MAX_ZOOM = 1.8
+const SVG_MAX_H = 216
+let chartZoom = 1
+let lastChartH = 0
+
+function fitChart(width: number, make: (W: number) => string): string {
+  chartZoom = Math.max(1, Math.min(CHART_MAX_ZOOM, width / CHART_BASE_W))
+  let svg = make(Math.round(width / chartZoom))
+  if (lastChartH * chartZoom > SVG_MAX_H) {
+    chartZoom = Math.max(1, SVG_MAX_H / lastChartH)
+    svg = make(Math.round(width / chartZoom))
+  }
+  return svg
+}
+
 function chartSvg(W: number, H: number, body: string, tips: Tip[], extraCss = ''): string {
   const { css, layer } = tipLayer(tips, W, H)
+  lastChartH = H
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="${FONT}" font-size="11" fill="${T_FG}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${Math.round(W * chartZoom)}" height="${Math.round(H * chartZoom)}" font-family="${FONT}" font-size="12" fill="${T_FG}">` +
     `<defs><filter id="sh" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000" flood-opacity="0.5"/></filter></defs>` +
     `<style>${css}${extraCss}</style>` +
     body + layer + '</svg>'
@@ -770,7 +797,7 @@ function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = '
   const labelW = 70, totalW = 64, top = 18
   const gap = 3
   const cellW = (W - labelW - totalW - gap * 23) / 24
-  const cellH = Math.max(16, Math.min(26, cellW * 0.8))
+  const cellH = Math.max(16, Math.min(30, cellW * 0.85))
   const rows = s.heat.length
   const gridH = rows * cellH + (rows - 1) * gap
   const H = Math.round(top + gridH + 40)
@@ -836,7 +863,7 @@ function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = '
 // Daily API-equivalent cost, stacked by kind, for the days given (oldest first).
 function trendSvg(daysIn: DayRow[], W: number): string {
   const s = { days: daysIn }
-  const left = 44, top = 14, bottom = 24, H = 190
+  const left = 46, top = 14, bottom = 24, H = tipHeight(6, true) + 8
   const plotW = W - left, plotH = H - top - bottom
   const n = s.days.length
   const slot = plotW / n
@@ -885,20 +912,35 @@ function trendSvg(daysIn: DayRow[], W: number): string {
   return chartSvg(W, H, body, tips, `.col:hover{fill-opacity:0.06}`)
 }
 
+// A long ranking goes in several Svgs of RANK_CHUNK rows, each short enough to
+// draw at full width (see SVG_MAX_H); shares are of the whole list.
+const RANK_CHUNK = 5
+
+function rankCharts(rows: RankRow[], width: number, color: string): string[] {
+  const total = Math.max(1e-9, rows.reduce((a, r) => a + r.cost, 0))
+  const max = Math.max(1e-9, ...rows.map(r => r.cost))
+  const out: string[] = []
+  for (let i = 0; i < rows.length; i += RANK_CHUNK) {
+    const part = rows.slice(i, i + RANK_CHUNK)
+    out.push(fitChart(width, W => rankSvg(part, W, color, total, max)))
+  }
+  return out
+}
+
 // A ranked list: name, share bar, two figures; every row has a tooltip.
 type RankRow = { name: string; mark?: string; cost: number; tokens: number; tip: Tip['rows']; note?: string }
 
-function rankSvg(rows: RankRow[], W: number, color: string): string {
-  const rowH = 30, top = 4
+function rankSvg(rows: RankRow[], W: number, color: string, total0?: number, max0?: number): string {
+  const rowH = 32, top = 4
   // Tall enough for the biggest tooltip, which may not leave the frame.
-  const tipH = Math.max(0, ...rows.map(r => 30 + (r.tip.length + 1) * 19 + (r.note ? 18 : 0)))
+  const tipH = Math.max(0, ...rows.map(r => tipHeight(r.tip.length + 1, !!r.note)))
   const H = Math.max(rowH * rows.length + top + 4, tipH + 8)
-  const total = Math.max(1e-9, rows.reduce((a, r) => a + r.cost, 0))
-  const max = Math.max(1e-9, ...rows.map(r => r.cost))
+  const total = total0 ?? Math.max(1e-9, rows.reduce((a, r) => a + r.cost, 0))
+  const max = max0 ?? Math.max(1e-9, ...rows.map(r => r.cost))
   const nameW = Math.min(240, Math.max(130, W * 0.3))
   const costW = 72, tokW = 64
   const barX = nameW + 8, barW = Math.max(40, W - barX - costW - tokW - 16)
-  const maxChars = Math.floor(nameW / 7.2)
+  const maxChars = Math.floor(nameW / 7.8)
   let body = ''
   const tips: Tip[] = []
   rows.forEach((r, i) => {
@@ -907,11 +949,11 @@ function rankSvg(rows: RankRow[], W: number, color: string): string {
     const name = r.name.length > maxChars ? r.name.slice(0, maxChars - 1) + '…' : r.name
     // One group per row, so hovering its text or bar still hovers the row.
     body += `<g id="h${i}" class="hv row"><rect class="bg" x="0" y="${y}" width="${W}" height="${rowH - 2}" rx="6" fill="#FFFFFF" fill-opacity="0"/>`
-    body += `<text x="8" y="${mid + 4}" font-size="12" font-family="ui-monospace,Consolas,monospace" fill="${T_FG}">${esc(name)}${r.mark ? `<tspan fill="${T_DIM}"> ${esc(r.mark)}</tspan>` : ''}</text>`
+    body += `<text x="8" y="${mid + 4.5}" font-size="13" font-family="ui-monospace,Consolas,monospace" fill="${T_FG}">${esc(name)}${r.mark ? `<tspan fill="${T_DIM}"> ${esc(r.mark)}</tspan>` : ''}</text>`
     body += `<rect x="${barX}" y="${mid - 4}" width="${barW}" height="8" rx="4" fill="#2C2C2C"/>`
     body += `<rect x="${barX}" y="${mid - 4}" width="${Math.max(3, (barW * r.cost) / max).toFixed(1)}" height="8" rx="4" fill="${color}"/>`
     body += `<text x="${W - costW - 8}" y="${mid + 4}" text-anchor="end" fill="${T_DIM}" style="font-variant-numeric:tabular-nums">${fmtTokens(r.tokens)}</text>`
-    body += `<text x="${W - 8}" y="${mid + 4}" text-anchor="end" font-size="12" font-weight="700" fill="#10B981" style="font-variant-numeric:tabular-nums">${fmtUsd(r.cost)}</text></g>`
+    body += `<text x="${W - 8}" y="${mid + 4.5}" text-anchor="end" font-size="13" font-weight="700" fill="#10B981" style="font-variant-numeric:tabular-nums">${fmtUsd(r.cost)}</text></g>`
     tips.push({
       x: barX + Math.min(barW, (barW * r.cost) / max) / 2, top: y, bottom: y + rowH,
       title: r.name,
@@ -1175,7 +1217,7 @@ export const register: Register = on => {
 
     // Charts are laid out at the pane's real width so their text stays 1:1.
     const cols = typeof (e.props as any)?.bodyColumns === 'number' ? (e.props as any).bodyColumns : 60
-    const chartW = Math.max(360, Math.min(1400, Math.round(cols * COL_PX - 32)))
+    const chartW = Math.max(360, Math.min(1600, Math.round(cols * COL_PX - 32)))
     const prefs: Settings = cleanSettings(await read($, settings))
     const rangeDays = prefs.range
     const rg = s?.ranges?.find(r => r.days === rangeDays) ?? s?.ranges?.[0] ?? null
@@ -1280,7 +1322,7 @@ export const register: Register = on => {
 
             {section('用量热力图 · 近 7 天', `按小时 · 颜色深浅 = ${prefs.heatMetric === 'cost' ? '费用' : 'tokens'} · 右侧为当天费用`)}
             {Svg ? (
-              <Svg source={heatSvg(s, chartW, now, prefs.heatMetric)} width={chartW} alt="近 7 天每小时 tokens 热力图" isInteractive />
+              <Svg source={fitChart(chartW, W => heatSvg(s, W, now, prefs.heatMetric))} width={chartW} alt="近 7 天每小时 tokens 热力图" isInteractive />
             ) : (
               <Box flexDirection="column">
                 {s.heat.map((row, d) => {
@@ -1301,7 +1343,7 @@ export const register: Register = on => {
             {section(`每日趋势 · ${rangeName(rangeDays)}`, rg ? `合计 ≈ ${fmtUsd(rg.cost)} · 活跃 ${rg.activeDays} 天 · 日均 ≈ ${fmtUsd(rg.cost / Math.max(1, rg.activeDays))}` : undefined)}
             {Svg ? (
               <Box flexDirection="column" gap={1}>
-                <Svg source={trendSvg(shownDays, chartW)} width={chartW} alt={`${rangeName(rangeDays)}每日 API 等值费用，按类型堆叠`} isInteractive />
+                <Svg source={fitChart(chartW, W => trendSvg(shownDays, W))} width={chartW} alt={`${rangeName(rangeDays)}每日 API 等值费用，按类型堆叠`} isInteractive />
                 <Text size="caption" dimColor>
                   {KINDS.map(k => (
                     <Text key={`lg-${k}`}>
@@ -1322,8 +1364,8 @@ export const register: Register = on => {
             {projects.length === 0 ? (
               <Text dimColor>这段时间还没有用量。</Text>
             ) : Svg ? (
-              <Svg
-                source={rankSvg(
+              <Box flexDirection="column">
+                {rankCharts(
                   projects.slice(0, 10).map(p => ({
                     name: p.name,
                     cost: p.cost,
@@ -1338,11 +1380,10 @@ export const register: Register = on => {
                   })),
                   chartW,
                   ACCENT,
-                )}
-                width={chartW}
-                alt={`${rangeName(rangeDays)}各项目的 API 等值费用排行`}
-                isInteractive
-              />
+                ).map((src, i) => (
+                  <Svg key={`rank-${i}`} source={src} width={chartW} alt={`${rangeName(rangeDays)}各项目的 API 等值费用排行`} isInteractive />
+                ))}
+              </Box>
             ) : (
               <Box flexDirection="column">
                 {projects.slice(0, 10).map(p => (
@@ -1358,8 +1399,8 @@ export const register: Register = on => {
             {models.length === 0 ? (
               <Text dimColor>这段时间还没有用量。</Text>
             ) : Svg ? (
-              <Svg
-                source={rankSvg(
+              <Box flexDirection="column">
+                {rankCharts(
                   models.map(m => ({
                     name: m.model.replace(/^claude-/, ''),
                     mark: m.isPriced ? undefined : '*',
@@ -1374,11 +1415,10 @@ export const register: Register = on => {
                   })),
                   chartW,
                   '#6B8AFD',
-                )}
-                width={chartW}
-                alt={`${rangeName(rangeDays)}各模型的 API 等值费用`}
-                isInteractive
-              />
+                ).map((src, i) => (
+                  <Svg key={`rank-${i}`} source={src} width={chartW} alt={`${rangeName(rangeDays)}各模型的 API 等值费用`} isInteractive />
+                ))}
+              </Box>
             ) : (
               <Box flexDirection="column">
                 {models.map(m => (
