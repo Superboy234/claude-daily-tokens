@@ -21,8 +21,10 @@ const live = atom({ plugin: 'daily-tokens', key: 'live' } as const, null, { shap
 const call = atom({ plugin: 'daily-tokens', key: 'call' } as const, null, { shape: 'call-1' })
 const collapsed = atom({ plugin: 'daily-tokens', key: 'collapsed' } as const, false)
 
-const DEFAULT_SETTINGS: Settings = { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens' }
-const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-1' })
+const DEFAULT_SETTINGS: Settings = { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1 }
+const STRIP_PERIODS = [1, 7, 30, 90]
+const STRIP_LABEL: Record<number, string> = { 1: '今日', 7: '近 1 周', 30: '近 1 月', 90: '近 3 月' }
+const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-2' })
 const SETTINGS_KEY = 'settings-1' // in $.store, shared by every session
 const RANGES = [7, 30, 90]
 
@@ -391,6 +393,7 @@ function cleanSettings(v: any): Settings {
     showBand: typeof o.showBand === 'boolean' ? o.showBand : DEFAULT_SETTINGS.showBand,
     range: RANGES.includes(o.range) ? o.range : DEFAULT_SETTINGS.range,
     heatMetric: o.heatMetric === 'cost' ? 'cost' : 'tokens',
+    stripPeriod: STRIP_PERIODS.includes(o.stripPeriod) ? o.stripPeriod : DEFAULT_SETTINGS.stripPeriod,
   }
 }
 
@@ -993,7 +996,8 @@ export const register: Register = on => {
     const s = await read($, stats)
     const lv = await read($, live)
     const c = await read($, call)
-    if (!cleanSettings(await read($, settings)).showBand) return next(e)
+    const prefs = cleanSettings(await read($, settings))
+    if (!prefs.showBand) return next(e)
     const isCollapsed = await read($, collapsed)
     if (e.props.hasSurvey || (s === null && lv === null && c === null)) return next(e)
     const el = $.ui.resolve(e)
@@ -1021,7 +1025,9 @@ export const register: Register = on => {
         hot: o.fullAt !== null,
       })
     }
-    if (s) parts.push({ key: 'today', label: '今日', value: `≈${fmtUsd(totalOf(s.cost))}`, color: '#F5B759' })
+    const period = prefs.stripPeriod
+    const periodCost = !s ? 0 : period === 1 ? totalOf(s.cost) : (s.ranges?.find(r => r.days === period)?.cost ?? 0)
+    if (s) parts.push({ key: 'today', label: STRIP_LABEL[period] ?? '今日', value: `≈${fmtUsd(periodCost)}`, color: '#F5B759' })
     if (s?.error) parts.push({ key: 'err', value: s.error, color: '#EF4444' })
 
     // The band reports its width in columns; on desktop a column is ~13px.
@@ -1217,6 +1223,15 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" gap={1} padding={1}>
+        {section('设置', '所有会话共用')}
+        <Box flexDirection="column" gap={1} paddingX={1} paddingY={isRich ? 1 : 0} borderStyle="round" borderColor="#3A3A3A">
+          {setRow('s-open', '启动时打开详情', '新会话开始时自动打开这个面板', choices('open', [[false, '关'], [true, '开']] as [boolean, string][], prefs.openOnStart, v => void changeSettings($, { openOnStart: v })))}
+          {setRow('s-band', '输入框上方卡片', '关闭后不显示卡片和状态条，可用 /tokens 打开面板', choices('band', [[true, '显示'], [false, '隐藏']] as [boolean, string][], prefs.showBand, v => void changeSettings($, { showBand: v })))}
+          {setRow('s-range', '默认范围', '趋势与排行显示的时间范围', choices('range2', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v })))}
+          {setRow('s-heat', '热力图颜色', '颜色深浅代表 tokens 还是费用', choices('heat', [['tokens', 'Tokens'], ['cost', '费用']] as ['tokens' | 'cost', string][], prefs.heatMetric, v => void changeSettings($, { heatMetric: v })))}
+          {setRow('s-strip', '状态条费用', '输入框上方状态条里显示哪段时间的费用', choices('strip', STRIP_PERIODS.map(n => [n, STRIP_LABEL[n]!] as [number, string]), prefs.stripPeriod, v => void changeSettings($, { stripPeriod: v })))}
+        </Box>
+
         {limits.length > 0 && section('订阅额度', lv ? `${fmtClock(lv.updatedAt)} 读取` : undefined)}
         {limits.length > 0 && (
           <Box flexDirection="row" gap={1} flexWrap="wrap">
@@ -1374,14 +1389,6 @@ export const register: Register = on => {
                 ))}
               </Box>
             )}
-
-            {section('设置', '所有会话共用')}
-            <Box flexDirection="column" gap={1} paddingX={1} paddingY={isRich ? 1 : 0} borderStyle="round" borderColor="#3A3A3A">
-              {setRow('s-open', '启动时打开详情', '新会话开始时自动打开这个面板', choices('open', [[false, '关'], [true, '开']] as [boolean, string][], prefs.openOnStart, v => void changeSettings($, { openOnStart: v })))}
-              {setRow('s-band', '输入框上方卡片', '关闭后不显示卡片和状态条，可用 /tokens 打开面板', choices('band', [[true, '显示'], [false, '隐藏']] as [boolean, string][], prefs.showBand, v => void changeSettings($, { showBand: v })))}
-              {setRow('s-range', '默认范围', '趋势与排行显示的时间范围', choices('range2', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v })))}
-              {setRow('s-heat', '热力图颜色', '颜色深浅代表 tokens 还是费用', choices('heat', [['tokens', 'Tokens'], ['cost', '费用']] as ['tokens' | 'cost', string][], prefs.heatMetric, v => void changeSettings($, { heatMetric: v })))}
-            </Box>
 
             <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1}>
               <Text size="caption" dimColor>

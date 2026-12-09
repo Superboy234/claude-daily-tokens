@@ -65,7 +65,7 @@ const VALUES: Record<string, unknown> = {
   live: { shape: 'live-1', value: L },
   call: { shape: 'call-1', value: C },
   collapsed: false,
-  settings: { shape: 'settings-1', value: { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens' } },
+  settings: { shape: 'settings-2', value: { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1 } },
 }
 const seed = (on: any) =>
   on('state.get', (_: unknown, e: any) => ({ value: { value: VALUES[e.key ?? e.ref?.key], version: 1 } }))
@@ -141,10 +141,21 @@ for (const [stored, want] of [[undefined, 0], [{ openOnStart: true }, 1]] as con
 
 test('the band draws nothing when the setting hides it', async ($, on) => {
   const prev = VALUES.settings
-  VALUES.settings = { shape: 'settings-1', value: { openOnStart: false, showBand: false, range: 30, heatMetric: 'tokens' } }
+  VALUES.settings = { shape: 'settings-2', value: { openOnStart: false, showBand: false, range: 30, heatMetric: 'tokens', stripPeriod: 1 } }
   seed(on)
   const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 100 }, surface: 'desktop' } as any)
   expect(await ui.find({ type: 'Text', text: /本会话/ })).toBeFalsy()
+  await ui.unmount()
+  VALUES.settings = prev
+})
+
+test('the strip shows the cost for the period the setting picks', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = { shape: 'settings-2', value: { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 30 } }
+  seed(on)
+  const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 100 }, surface: 'desktop' } as any)
+  expect((await ui.find({ type: 'Text', text: /^近 1 月 $/ }))?.text).toBe('近 1 月 ')
+  expect((await ui.find({ type: 'Text', text: /^≈\$27\.00$/ }))?.text).toBe('≈$27.00')
   await ui.unmount()
   VALUES.settings = prev
 })

@@ -78,6 +78,8 @@ export type Settings = {
   range: number
   /** What the heat map's colour measures. */
   heatMetric: 'tokens' | 'cost'
+  /** The period the strip's cost figure covers: 1 (today), 7, 30 or 90 days. */
+  stripPeriod: number
 }
 
 export type Stats = {
