@@ -58,6 +58,28 @@ export type LastCall = {
   outputTokens: number
 }
 
+/** Totals for the last `days` days, today included. */
+export type RangeAgg = {
+  days: number
+  tokens: number
+  cost: number
+  requests: number
+  activeDays: number
+  models: ModelRow[]
+  projects: ProjectRow[]
+}
+
+export type Settings = {
+  /** Open the details pane when a session starts. */
+  openOnStart: boolean
+  /** Draw the card and strip above the prompt. */
+  showBand: boolean
+  /** Days the pane's trend chart and rankings cover: 7, 30 or 90. */
+  range: number
+  /** What the heat map's colour measures. */
+  heatMetric: 'tokens' | 'cost'
+}
+
 export type Stats = {
   date: string
   updatedAt: number
@@ -67,10 +89,8 @@ export type Stats = {
   days: DayRow[]
   /** Today's models. */
   models: ModelRow[]
-  /** The last 7 days' models. */
-  models7: ModelRow[]
-  /** The last 7 days' projects (by working folder). */
-  projects: ProjectRow[]
+  /** 7, 30 and 90 days. */
+  ranges: RangeAgg[]
   /** Dates of the heat rows, oldest first; the last is today. */
   heatDays: string[]
   /** heat[day][hour] for the last 7 days. */
@@ -121,6 +141,7 @@ declare module 'claude-code' {
       live: Shaped<Live | null>
       call: Shaped<Call | null>
       collapsed: boolean
+      settings: Shaped<Settings>
     }
   }
 }

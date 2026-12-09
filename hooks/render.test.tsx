@@ -2,8 +2,8 @@ import { expect, test } from 'claude-code/testing'
 
 const T = { input: 100, cacheWrite: 2000, cacheRead: 30000, output: 400 }
 const Cst = { input: 0.01, cacheWrite: 0.02, cacheRead: 0.03, output: 0.04 }
-const day = (i: number) => new Date(Date.UTC(2026, 10, 8 + i)).toISOString().slice(0, 10)
-const days = Array.from({ length: 30 }, (_, i) => ({ date: day(i), tokens: i * 1e6, cost: i, requests: i * 3, t: T, c: Cst }))
+const day = (i: number) => new Date(Date.UTC(2026, 8, 10 + i)).toISOString().slice(0, 10)
+const days = Array.from({ length: 90 }, (_, i) => ({ date: day(i), tokens: i * 1e6, cost: i, requests: i * 3, t: T, c: Cst }))
 const heat = Array.from({ length: 7 }, (_, d) => Array.from({ length: 24 }, (_, h) => ({ tokens: (d + 1) * h * 1000, cost: h * 0.01, requests: h })))
 const S = {
   date: '2026-12-06',
@@ -14,14 +14,21 @@ const S = {
     { model: 'claude-opus-5-5', tokens: 700000, cost: 0.55, isPriced: true },
     { model: 'mystery-model', tokens: 71800, cost: 0.07, isPriced: false },
   ],
-  models7: [
-    { model: 'claude-opus-5-5', tokens: 7000000, cost: 5.5, isPriced: true },
-    { model: 'mystery-model', tokens: 718000, cost: 0.7, isPriced: false },
-  ],
-  projects: [
-    { name: 'claude-daily-tokens', tokens: 5e6, cost: 4, todayCost: 0.5, requests: 80, sessions: 3 },
-    { name: 'other', tokens: 1e6, cost: 1, todayCost: 0, requests: 9, sessions: 1 },
-  ],
+  ranges: [7, 30, 90].map(n => ({
+    days: n,
+    tokens: n * 1e6,
+    cost: n * 0.9,
+    requests: n * 10,
+    activeDays: Math.min(n, 12),
+    models: [
+      { model: 'claude-opus-5-5', tokens: 7000000, cost: 5.5, isPriced: true },
+      { model: 'mystery-model', tokens: 718000, cost: 0.7, isPriced: false },
+    ],
+    projects: [
+      { name: 'claude-daily-tokens', tokens: 5e6, cost: 4, todayCost: 0.5, requests: 80, sessions: 3 },
+      { name: 'other', tokens: 1e6, cost: 1, todayCost: 0, requests: 9, sessions: 1 },
+    ],
+  })),
   days,
   heatDays: days.slice(-7).map(d => d.date),
   heat,
@@ -54,10 +61,11 @@ const C = {
   newTokens: 2665, cachedTokens: 294846, stepHit: 99.1, turnMs: 8160, turns: 118,
 }
 const VALUES: Record<string, unknown> = {
-  stats: { shape: 'stats-3', value: S },
+  stats: { shape: 'stats-4', value: S },
   live: { shape: 'live-1', value: L },
   call: { shape: 'call-1', value: C },
   collapsed: false,
+  settings: { shape: 'settings-1', value: { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens' } },
 }
 const seed = (on: any) =>
   on('state.get', (_: unknown, e: any) => ({ value: { value: VALUES[e.key ?? e.ref?.key], version: 1 } }))
@@ -82,7 +90,7 @@ test('the pane draws the details on every surface', async ($, on) => {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /订阅额度/ }))?.text).toBe('订阅额度')
     expect((await ui.find({ type: 'Text', text: /42 次请求/ }))?.text).toContain('42 次请求')
-    for (const title of ['用量热力图 · 近 7 天', '每日趋势 · 近 30 天', '项目排行 · 近 7 天', '模型 · 近 7 天']) {
+    for (const title of ['费用估算', '用量热力图 · 近 7 天', '每日趋势 · 近 1 月', '项目排行 · 近 1 月', '模型 · 近 1 月', '设置']) {
       expect((await ui.find({ type: 'Text', text: title }))?.text).toBe(title)
     }
     if (surface === 'terminal') expect((await ui.find({ type: 'Text', text: /claude-daily-tokens/ }))?.text).toBe('claude-daily-tokens')
@@ -108,4 +116,35 @@ test('the band draws the card and a one-line strip', async ($, on) => {
     expect(opened).toBe('daily-tokens')
     await ui.unmount()
   }
+})
+
+const startStubs = (on: any, stored: unknown) => {
+  on('store.get', () => ({ value: stored }))
+  on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: undefined }))
+  on('clock.every', () => ({ value: { stop: () => {} } }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 0 } } }))
+  on('session.info', () => ({ value: { transcriptPath: '' } }))
+}
+
+for (const [stored, want] of [[undefined, 0], [{ openOnStart: true }, 1]] as const) {
+  test(`a session start opens the pane ${want} time(s) when openOnStart is ${String((stored as any)?.openOnStart ?? false)}`, async ($, on) => {
+    seed(on)
+    let opened = 0
+    on('ui.open', () => ((opened += 1), { value: { isPlaced: true } }))
+    on('state.set', () => ({ value: { isSet: true, version: 2 } }))
+    startStubs(on, stored)
+    await ($ as any).session.start({ source: 'startup', cwd: 'C://work' })
+    expect(opened).toBe(want)
+  })
+}
+
+test('the band draws nothing when the setting hides it', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = { shape: 'settings-1', value: { openOnStart: false, showBand: false, range: 30, heatMetric: 'tokens' } }
+  seed(on)
+  const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 100 }, surface: 'desktop' } as any)
+  expect(await ui.find({ type: 'Text', text: /本会话/ })).toBeFalsy()
+  await ui.unmount()
+  VALUES.settings = prev
 })

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Call, CostParts, DayRow, LastCall, LimitRow, Live, ModelRow, Stats, TokenCounts, WindowSpend } from '../types'
+import type { Call, CostParts, DayRow, LastCall, LimitRow, Live, ModelRow, Settings, Stats, TokenCounts, WindowSpend } from '../types'
 
 // Claude usage at a glance: the account's 5-hour and weekly limits (as Claude
 // Code reports them), the context window, and token usage across every local
@@ -16,10 +16,15 @@ const DAY = 24 * HOUR
 const SPAN: Record<string, number> = { five_hour: 5 * HOUR, seven_day: 7 * DAY }
 const LIMIT_NAME: Record<string, string> = { five_hour: '5 小时额度', seven_day: '每周额度', spend_limit: '消费额度' }
 
-const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-3' })
+const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-4' })
 const live = atom({ plugin: 'daily-tokens', key: 'live' } as const, null, { shape: 'live-1' })
 const call = atom({ plugin: 'daily-tokens', key: 'call' } as const, null, { shape: 'call-1' })
 const collapsed = atom({ plugin: 'daily-tokens', key: 'collapsed' } as const, false)
+
+const DEFAULT_SETTINGS: Settings = { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens' }
+const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-1' })
+const SETTINGS_KEY = 'settings-1' // in $.store, shared by every session
+const RANGES = [7, 30, 90]
 
 // ---------------------------------------------------------------- pricing
 
@@ -59,7 +64,7 @@ type Bucket = {
   projects: Map<string, ProjectAgg>
 }
 
-const HORIZON_DAYS = 30 // the trend chart's span; the heat map and rankings use the last 7
+const HORIZON_DAYS = 90 // the longest range; the heat map uses the last 7
 
 const zeroT = (): TokenCounts => ({ input: 0, cacheWrite: 0, cacheRead: 0, output: 0 })
 
@@ -234,12 +239,11 @@ function addModels(into: Map<string, ModelRow>, b: Bucket) {
 function snapshot(lv: Live | null, error: string | null): Stats {
   const now = Date.now()
   const today0 = midnight(now)
-  const week0 = midnight(now - 6 * DAY)
   const tokens = zeroT()
   const cost = zeroT()
   const models = new Map<string, ModelRow>()
-  const models7 = new Map<string, ModelRow>()
-  const projects = new Map<string, { tokens: number; cost: number; todayCost: number; requests: number; files: Set<string> }>()
+  type ProjAcc = { tokens: number; cost: number; todayCost: number; requests: number; files: Set<string> }
+  const ranges = RANGES.map(n => ({ n, tokens: 0, cost: 0, requests: 0, models: new Map<string, ModelRow>(), projects: new Map<string, ProjAcc>() }))
   const files = new Set<string>()
   let requests = 0
 
@@ -273,16 +277,21 @@ function snapshot(lv: Live | null, error: string | null): Stats {
         cell.requests += b.requests
       }
     }
-    if (k >= week0) {
-      addModels(models7, b)
+    const daysAgo = di === undefined ? Infinity : days.length - 1 - di
+    for (const r of ranges) {
+      if (daysAgo >= r.n) continue
+      r.tokens += bt
+      r.cost += bc
+      r.requests += b.requests
+      addModels(r.models, b)
       for (const [name, pa] of b.projects) {
-        const r = projects.get(name) ?? { tokens: 0, cost: 0, todayCost: 0, requests: 0, files: new Set<string>() }
-        r.tokens += pa.tokens
-        r.cost += pa.cost
-        if (k >= today0) r.todayCost += pa.cost
-        r.requests += pa.requests
-        for (const f of pa.files) r.files.add(f)
-        projects.set(name, r)
+        const p = r.projects.get(name) ?? { tokens: 0, cost: 0, todayCost: 0, requests: 0, files: new Set<string>() }
+        p.tokens += pa.tokens
+        p.cost += pa.cost
+        if (k >= today0) p.todayCost += pa.cost
+        p.requests += pa.requests
+        for (const f of pa.files) p.files.add(f)
+        r.projects.set(name, p)
       }
     }
     if (k < today0) continue
@@ -304,8 +313,18 @@ function snapshot(lv: Live | null, error: string | null): Stats {
     cost,
     days,
     models: [...models.values()].sort((x, y) => y.cost - x.cost),
-    models7: [...models7.values()].sort((x, y) => y.cost - x.cost),
-    projects: [...projects].map(([name, r]) => ({ name, tokens: r.tokens, cost: r.cost, todayCost: r.todayCost, requests: r.requests, sessions: r.files.size })).sort((x, y) => y.cost - x.cost),
+    ranges: ranges.map(r => ({
+      days: r.n,
+      tokens: r.tokens,
+      cost: r.cost,
+      requests: r.requests,
+      activeDays: days.slice(-r.n).filter(d => d.requests > 0).length,
+      models: [...r.models.values()].sort((x, y) => y.cost - x.cost),
+      projects: [...r.projects]
+        .map(([name, p]) => ({ name, tokens: p.tokens, cost: p.cost, todayCost: p.todayCost, requests: p.requests, sessions: p.files.size }))
+        .sort((x, y) => y.cost - x.cost)
+        .slice(0, 30),
+    })),
     heatDays,
     heat,
     sessionTokens: state.sessionTokens,
@@ -363,6 +382,29 @@ async function saveLimits($: EngineInterface, limits: LimitRow[]): Promise<void>
   } catch {
     // Another session holds the store's lock; the next reading saves it.
   }
+}
+
+function cleanSettings(v: any): Settings {
+  const o = v && typeof v === 'object' ? v : {}
+  return {
+    openOnStart: typeof o.openOnStart === 'boolean' ? o.openOnStart : DEFAULT_SETTINGS.openOnStart,
+    showBand: typeof o.showBand === 'boolean' ? o.showBand : DEFAULT_SETTINGS.showBand,
+    range: RANGES.includes(o.range) ? o.range : DEFAULT_SETTINGS.range,
+    heatMetric: o.heatMetric === 'cost' ? 'cost' : 'tokens',
+  }
+}
+
+async function loadSettings($: EngineInterface): Promise<Settings> {
+  let v: Settings = DEFAULT_SETTINGS
+  try { v = cleanSettings(await $.store.get(SETTINGS_KEY)) } catch {}
+  await update($, settings, () => v)
+  return v
+}
+
+async function changeSettings($: EngineInterface, patch: Partial<Settings>): Promise<void> {
+  const next = cleanSettings({ ...cleanSettings(await read($, settings)), ...patch })
+  await update($, settings, () => next)
+  try { await $.store.set(SETTINGS_KEY, next) } catch {}
 }
 
 async function refreshLive($: EngineInterface): Promise<Live | null> {
@@ -719,7 +761,9 @@ function chartSvg(W: number, H: number, body: string, tips: Tip[], extraCss = ''
 const HEAT = ['#262626', '#4A2C20', '#7A3B23', '#B4532F', '#E07A52', '#FFB089']
 
 // Tokens by hour for the last 7 days: rows are days (today last), columns hours.
-function heatSvg(s: Stats, W: number, now: number): string {
+function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = 'tokens'): string {
+  const val = (c: { tokens: number; cost: number }) => (metric === 'cost' ? c.cost : c.tokens)
+  const fmtV = (v: number) => (metric === 'cost' ? fmtUsd(v) : fmtTokens(v))
   const labelW = 70, totalW = 64, top = 18
   const gap = 3
   const cellW = (W - labelW - totalW - gap * 23) / 24
@@ -727,7 +771,7 @@ function heatSvg(s: Stats, W: number, now: number): string {
   const rows = s.heat.length
   const gridH = rows * cellH + (rows - 1) * gap
   const H = Math.round(top + gridH + 40)
-  const max = Math.max(1, ...s.heat.flat().map(c => c.tokens))
+  const max = Math.max(1e-9, ...s.heat.flat().map(val))
   const nowHour = new Date(now).getHours()
   let body = ''
   const tips: Tip[] = []
@@ -745,7 +789,7 @@ function heatSvg(s: Stats, W: number, now: number): string {
     row.forEach((c, h) => {
       const x = labelW + h * (cellW + gap)
       const isFuture = isToday && h > nowHour
-      const level = c.tokens > 0 ? Math.max(1, Math.ceil(Math.sqrt(c.tokens / max) * 5)) : 0
+      const level = val(c) > 0 ? Math.max(1, Math.ceil(Math.sqrt(val(c) / max) * 5)) : 0
       const fill = HEAT[Math.min(5, level)]!
       const attrs = `x="${f1(x)}" y="${f1(y)}" width="${f1(cellW)}" height="${f1(cellH)}" rx="3.5"`
       if (isFuture) {
@@ -763,7 +807,9 @@ function heatSvg(s: Stats, W: number, now: number): string {
             { label: 'Tokens', value: fmtTokens(c.tokens) },
             { label: 'API 等值', value: `≈ ${fmtUsd(c.cost)}` },
             { label: '请求', value: `${c.requests} 次` },
-            { label: '占当天', value: `${Math.round((c.tokens / Math.max(1, dayTokens)) * 100)}%` },
+            metric === 'cost'
+              ? { label: '占当天费用', value: `${Math.round((c.cost / Math.max(1e-9, dayCost)) * 100)}%` }
+              : { label: '占当天', value: `${Math.round((c.tokens / Math.max(1, dayTokens)) * 100)}%` },
           ],
         })
       } else {
@@ -777,15 +823,16 @@ function heatSvg(s: Stats, W: number, now: number): string {
   HEAT.forEach((col, i) => (body += `<rect x="${labelW + 16 + i * 15}" y="${ly - 9}" width="11" height="11" rx="2.5" fill="${col}"/>`))
   body += `<text x="${labelW + 16 + HEAT.length * 15 + 3}" y="${ly}" fill="${T_DIM}">多</text>`
   let peak = { d: -1, h: -1, t: 0 }
-  s.heat.forEach((row, d) => row.forEach((c, h) => { if (c.tokens > peak.t) peak = { d, h, t: c.tokens } }))
+  s.heat.forEach((row, d) => row.forEach((c, h) => { if (val(c) > peak.t) peak = { d, h, t: val(c) } }))
   if (peak.d >= 0) {
-    body += `<text x="${W}" y="${ly}" text-anchor="end" fill="${T_DIM}">峰值 ${esc(dayLabel(s.heatDays[peak.d]!))} ${String(peak.h).padStart(2, '0')}:00 · ${fmtTokens(peak.t)}</text>`
+    body += `<text x="${W}" y="${ly}" text-anchor="end" fill="${T_DIM}">峰值 ${esc(dayLabel(s.heatDays[peak.d]!))} ${String(peak.h).padStart(2, '0')}:00 · ${fmtV(peak.t)}</text>`
   }
   return chartSvg(W, H, body, tips, `.cell{transition:filter .1s}.cell:hover{filter:brightness(1.3);stroke:${T_FG};stroke-width:1.5}`)
 }
 
-// Daily API-equivalent cost for the last 30 days, stacked by kind.
-function trendSvg(s: Stats, W: number): string {
+// Daily API-equivalent cost, stacked by kind, for the days given (oldest first).
+function trendSvg(daysIn: DayRow[], W: number): string {
+  const s = { days: daysIn }
   const left = 44, top = 14, bottom = 24, H = 190
   const plotW = W - left, plotH = H - top - bottom
   const n = s.days.length
@@ -813,7 +860,8 @@ function trendSvg(s: Stats, W: number): string {
       body += `<rect x="${(cx - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${COLORS[k]}" fill-opacity="${isToday ? 1 : 0.82}"/>`
     }
     if (isToday) body += `<rect x="${(cx - barW / 2 - 2).toFixed(1)}" y="${(y - 2).toFixed(1)}" width="${(barW + 4).toFixed(1)}" height="${(top + plotH - y + 2).toFixed(1)}" rx="2" fill="none" stroke="${ACCENT}" stroke-width="1.2"/>`
-    if (i % 5 === (n - 1) % 5 || isToday) {
+    const every = n <= 10 ? 1 : n <= 31 ? 5 : 15
+    if (i % every === (n - 1) % every || isToday) {
       body += `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="${isToday ? ACCENT : T_DIM}"${isToday ? ' font-weight="700"' : ''}>${d.date.slice(5).replace('-', '/')}</text>`
     }
     const id = tips.length
@@ -877,22 +925,23 @@ function rankSvg(rows: RankRow[], W: number, color: string): string {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const result = await next(e)
-    await $.command.register({ name: 'tokens', description: '打开 Claude 用量面板（额度、热力图、趋势、项目与模型）' })
-    void $.ui.open({ id: PANE, title: TITLE })
-    void refresh($)
-    $.clock.every(30_000, () => void refresh($))
+    await $.command.register({ name: 'tokens', description: '打开 Claude 用量面板（额度、费用估算、热力图、趋势、排行与设置）' })
+    const prefs = await loadSettings($)
+    if (prefs.openOnStart) void $.ui.open({ id: PANE, title: TITLE })
+    void refresh($).catch(() => {})
+    $.clock.every(30_000, () => void refresh($).catch(() => {}))
     return result
   })
 
   on('command.run', { command: 'tokens' }, async $ => {
     await $.ui.open({ id: PANE, title: TITLE })
-    void refresh($)
+    void refresh($).catch(() => {})
     return { text: '已打开 Claude 用量面板。' }
   })
 
   on('session.measure', async ($, e, next) => {
     const result = await next(e)
-    void refreshLive($)
+    void refreshLive($).catch(() => {})
     return result
   })
 
@@ -922,7 +971,7 @@ export const register: Register = on => {
         turns,
       }
       await update($, call, prev => ({ ...c, turnMs: prev?.turnMs ?? null }))
-      void refreshLive($)
+      void refreshLive($).catch(() => {})
     }
     return r
   })
@@ -934,7 +983,7 @@ export const register: Register = on => {
       const ms = e.durationMs || (turnStartedAt ? Date.now() - turnStartedAt : 0)
       await update($, call, prev => (prev ? { ...prev, turnMs: ms, turns } : prev))
     }
-    void refresh($)
+    void refresh($).catch(() => {})
     return result
   })
 
@@ -944,6 +993,7 @@ export const register: Register = on => {
     const s = await read($, stats)
     const lv = await read($, live)
     const c = await read($, call)
+    if (!cleanSettings(await read($, settings)).showBand) return next(e)
     const isCollapsed = await read($, collapsed)
     if (e.props.hasSurvey || (s === null && lv === null && c === null)) return next(e)
     const el = $.ui.resolve(e)
@@ -1120,10 +1170,50 @@ export const register: Register = on => {
     // Charts are laid out at the pane's real width so their text stays 1:1.
     const cols = typeof (e.props as any)?.bodyColumns === 'number' ? (e.props as any).bodyColumns : 60
     const chartW = Math.max(360, Math.min(1400, Math.round(cols * COL_PX - 32)))
-    const days30 = s ? s.days.reduce((a, d) => a + d.cost, 0) : 0
-    const active30 = s ? s.days.filter(d => d.cost > 0).length : 0
+    const prefs: Settings = cleanSettings(await read($, settings))
+    const rangeDays = prefs.range
+    const rg = s?.ranges?.find(r => r.days === rangeDays) ?? s?.ranges?.[0] ?? null
+    const rangeName = (n: number) => (n === 7 ? '近 1 周' : n === 30 ? '近 1 月' : n === 90 ? '近 3 月' : `近 ${n} 天`)
+    const shownDays = s ? s.days.slice(-rangeDays) : []
     const week = s ? s.days.slice(-7) : []
     const todayModel = new Map((s?.models ?? []).map(m => [m.model, m]))
+    const projects = rg?.projects ?? []
+    const models = rg?.models ?? []
+
+    // A row of choice buttons; the chosen one is marked.
+    const choices = <V,>(key: string, options: [V, string][], current: V, pick: (v: V) => void) => (
+      <Box key={key} flexDirection="row" gap={1} flexWrap="wrap">
+        {options.map(([v, label]) => (
+          <Button key={`${key}-${String(v)}`} label={v === current ? `● ${label}` : label} onPress={() => pick(v)} />
+        ))}
+      </Box>
+    )
+    const setRow = (key: string, label: string, hint: string, control: unknown) => (
+      <Box key={key} flexDirection="row" justifyContent="space-between" alignItems="center" gap={2} flexWrap="wrap">
+        <Box flexDirection="column" flexShrink={1}>
+          <Text>{label}</Text>
+          <Text size="caption" dimColor>{hint}</Text>
+        </Box>
+        {control as any}
+      </Box>
+    )
+    const rangeTile = (n: number, label: string, cost: number, tokens: number, requests: number, active: number) => (
+      <Box
+        key={`rt-${n}`}
+        flexDirection="column"
+        flexGrow={1}
+        minWidth={16}
+        paddingX={1}
+        paddingY={isRich ? 1 : 0}
+        borderStyle="round"
+        borderColor={n === rangeDays ? ACCENT : '#3A3A3A'}
+      >
+        <Text size="caption" dimColor>{label}</Text>
+        <Text size="heading" weight="bold" color="#10B981" tabular>≈ {fmtUsd(cost)}</Text>
+        <Text size="caption" dimColor tabular>{fmtTokens(tokens)} · {requests} 次</Text>
+        {n > 1 ? <Text size="caption" dimColor tabular>日均 ≈ {fmtUsd(cost / Math.max(1, active))} · 活跃 {active} 天</Text> : <Text size="caption" dimColor> </Text>}
+      </Box>
+    )
 
     return (
       <Box flexDirection="column" gap={1} padding={1}>
@@ -1135,7 +1225,7 @@ export const register: Register = on => {
         )}
 
         {s === null ? (
-          <Text dimColor>正在统计近 30 天用量…（首次需要读取全部会话记录）</Text>
+          <Text dimColor>正在统计近 3 个月用量…（首次需要读取全部会话记录）</Text>
         ) : (
           <Box flexDirection="column" gap={1}>
             {/* ---- today headline */}
@@ -1162,9 +1252,20 @@ export const register: Register = on => {
               {KINDS.map(k => tile(k, s))}
             </Box>
 
-            {section('用量热力图 · 近 7 天', '按小时 · 颜色深浅 = tokens · 右侧为当天费用')}
+            {section('费用估算', 'API 标价等值 · 日均按有用量的天数计')}
+            <Box flexDirection="row" gap={1} flexWrap="wrap">
+              {rangeTile(1, '今日', totalOf(s.cost), totalOf(s.tokens), s.requests, 1)}
+              {(s.ranges ?? []).map(r => rangeTile(r.days, rangeName(r.days), r.cost, r.tokens, r.requests, r.activeDays))}
+            </Box>
+            {rg && rg.activeDays > 0 && (
+              <Text size="footnote" dimColor tabular>
+                按{rangeName(rg.days)}日均推算：每月 ≈ {fmtUsd((rg.cost / rg.activeDays) * 30)}（每天都用）· ≈ {fmtUsd((rg.cost / rg.days) * 30)}（按实际使用频率）
+              </Text>
+            )}
+
+            {section('用量热力图 · 近 7 天', `按小时 · 颜色深浅 = ${prefs.heatMetric === 'cost' ? '费用' : 'tokens'} · 右侧为当天费用`)}
             {Svg ? (
-              <Svg source={heatSvg(s, chartW, now)} width={chartW} alt="近 7 天每小时 tokens 热力图" isInteractive />
+              <Svg source={heatSvg(s, chartW, now, prefs.heatMetric)} width={chartW} alt="近 7 天每小时 tokens 热力图" isInteractive />
             ) : (
               <Box flexDirection="column">
                 {s.heat.map((row, d) => {
@@ -1178,10 +1279,14 @@ export const register: Register = on => {
               </Box>
             )}
 
-            {section('每日趋势 · 近 30 天', `合计 ≈ ${fmtUsd(days30)} · 活跃 ${active30} 天 · 日均 ≈ ${fmtUsd(days30 / Math.max(1, active30))}`)}
+            <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1} gap={1} flexWrap="wrap">
+              <Text weight="semibold">范围</Text>
+              {choices('range', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v }))}
+            </Box>
+            {section(`每日趋势 · ${rangeName(rangeDays)}`, rg ? `合计 ≈ ${fmtUsd(rg.cost)} · 活跃 ${rg.activeDays} 天 · 日均 ≈ ${fmtUsd(rg.cost / Math.max(1, rg.activeDays))}` : undefined)}
             {Svg ? (
               <Box flexDirection="column" gap={1}>
-                <Svg source={trendSvg(s, chartW)} width={chartW} alt="近 30 天每日 API 等值费用，按类型堆叠" isInteractive />
+                <Svg source={trendSvg(shownDays, chartW)} width={chartW} alt={`${rangeName(rangeDays)}每日 API 等值费用，按类型堆叠`} isInteractive />
                 <Text size="caption" dimColor>
                   {KINDS.map(k => (
                     <Text key={`lg-${k}`}>
@@ -1198,13 +1303,13 @@ export const register: Register = on => {
               </Box>
             )}
 
-            {section('项目排行 · 近 7 天', `${s.projects.length} 个项目`)}
-            {s.projects.length === 0 ? (
-              <Text dimColor>近 7 天还没有用量。</Text>
+            {section(`项目排行 · ${rangeName(rangeDays)}`, `${projects.length} 个项目`)}
+            {projects.length === 0 ? (
+              <Text dimColor>这段时间还没有用量。</Text>
             ) : Svg ? (
               <Svg
                 source={rankSvg(
-                  s.projects.slice(0, 10).map(p => ({
+                  projects.slice(0, 10).map(p => ({
                     name: p.name,
                     cost: p.cost,
                     tokens: p.tokens,
@@ -1220,12 +1325,12 @@ export const register: Register = on => {
                   ACCENT,
                 )}
                 width={chartW}
-                alt="近 7 天各项目的 API 等值费用排行"
+                alt={`${rangeName(rangeDays)}各项目的 API 等值费用排行`}
                 isInteractive
               />
             ) : (
               <Box flexDirection="column">
-                {s.projects.slice(0, 10).map(p => (
+                {projects.slice(0, 10).map(p => (
                   <Box key={`p-${p.name}`} flexDirection="row" justifyContent="space-between">
                     <Text mono>{p.name}</Text>
                     <Text tabular>{fmtTokens(p.tokens)} · <Text color="#10B981" bold>{fmtUsd(p.cost)}</Text></Text>
@@ -1234,13 +1339,13 @@ export const register: Register = on => {
               </Box>
             )}
 
-            {section('模型 · 近 7 天')}
-            {s.models7.length === 0 ? (
-              <Text dimColor>近 7 天还没有用量。</Text>
+            {section(`模型 · ${rangeName(rangeDays)}`)}
+            {models.length === 0 ? (
+              <Text dimColor>这段时间还没有用量。</Text>
             ) : Svg ? (
               <Svg
                 source={rankSvg(
-                  s.models7.map(m => ({
+                  models.map(m => ({
                     name: m.model.replace(/^claude-/, ''),
                     mark: m.isPriced ? undefined : '*',
                     cost: m.cost,
@@ -1256,12 +1361,12 @@ export const register: Register = on => {
                   '#6B8AFD',
                 )}
                 width={chartW}
-                alt="近 7 天各模型的 API 等值费用"
+                alt={`${rangeName(rangeDays)}各模型的 API 等值费用`}
                 isInteractive
               />
             ) : (
               <Box flexDirection="column">
-                {s.models7.map(m => (
+                {models.map(m => (
                   <Box key={`m-${m.model}`} flexDirection="row" justifyContent="space-between">
                     <Text mono>{m.model}{m.isPriced ? '' : ' *'}</Text>
                     <Text tabular>{fmtTokens(m.tokens)} · <Text color="#10B981" bold>{fmtUsd(m.cost)}</Text></Text>
@@ -1270,10 +1375,18 @@ export const register: Register = on => {
               </Box>
             )}
 
+            {section('设置', '所有会话共用')}
+            <Box flexDirection="column" gap={1} paddingX={1} paddingY={isRich ? 1 : 0} borderStyle="round" borderColor="#3A3A3A">
+              {setRow('s-open', '启动时打开详情', '新会话开始时自动打开这个面板', choices('open', [[false, '关'], [true, '开']] as [boolean, string][], prefs.openOnStart, v => void changeSettings($, { openOnStart: v })))}
+              {setRow('s-band', '输入框上方卡片', '关闭后不显示卡片和状态条，可用 /tokens 打开面板', choices('band', [[true, '显示'], [false, '隐藏']] as [boolean, string][], prefs.showBand, v => void changeSettings($, { showBand: v })))}
+              {setRow('s-range', '默认范围', '趋势与排行显示的时间范围', choices('range2', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v })))}
+              {setRow('s-heat', '热力图颜色', '颜色深浅代表 tokens 还是费用', choices('heat', [['tokens', 'Tokens'], ['cost', '费用']] as ['tokens' | 'cost', string][], prefs.heatMetric, v => void changeSettings($, { heatMetric: v })))}
+            </Box>
+
             <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1}>
               <Text size="caption" dimColor>
                 {fmtClock(s.updatedAt)} 更新 · 费用按 Anthropic API 标价估算，不是订阅实际扣费
-                {s.models7.some(m => !m.isPriced) ? ' · * 未知模型按 Opus 5.5 计' : ''}
+                {models.some(m => !m.isPriced) ? ' · * 未知模型按 Opus 5.5 计' : ''}
               </Text>
               <Button key="refresh" label="刷新" onPress={() => refresh($)} />
             </Box>
