@@ -976,11 +976,13 @@ function rankSvg(rows: RankRow[], W: number, color: string, total0?: number, max
 
 type StripPart = { key: string; label?: string; value: string; color?: string; note?: string; hot?: boolean }
 
-// Measured on desktop: a strip character is ~10.5 px (CJK ~18 px), and the
-// buttons, dot and gaps take ~200 px of a band about 13 px per column wide.
+// Measured on desktop from a screenshot: a strip character is ~12.2 px (CJK
+// ~24 px), and the padding and buttons take ~240 px of a band about 13 px per
+// column wide. The figures here err wide: dropping one more item is better
+// than cutting off the cost.
 // In the terminal a column is a character (CJK two) and the buttons ~16.
 function stripWidth(parts: StripPart[], isTerminal: boolean): number {
-  const ascii = isTerminal ? 1 : 10.5, cjk = isTerminal ? 2 : 18
+  const ascii = isTerminal ? 1 : 12.6, cjk = isTerminal ? 2 : 25
   const w = (str: string) => [...str].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? cjk : ascii), 0)
   let n = w('● ')
   parts.forEach((p, i) => {
@@ -1003,7 +1005,7 @@ const STRIP_CUTS: ((ps: StripPart[]) => StripPart[])[] = [
 ]
 
 function fitStrip<P extends StripPart>(parts: P[], cols: number, isTerminal: boolean): P[] {
-  const room = isTerminal ? cols - 16 : cols * COL_PX - 200
+  const room = isTerminal ? cols - 16 : cols * COL_PX - 260
   let out = parts as StripPart[]
   for (const cut of STRIP_CUTS) {
     if (stripWidth(out, isTerminal) <= room) break
