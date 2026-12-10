@@ -80,6 +80,8 @@ export type Settings = {
   heatMetric: 'tokens' | 'cost'
   /** The period the strip's cost figure covers: 1 (today), 7, 30 or 90 days. */
   stripPeriod: number
+  /** The subscription's monthly price in USD, for the value estimate; 0 when unset. */
+  plan: number
 }
 
 export type Stats = {

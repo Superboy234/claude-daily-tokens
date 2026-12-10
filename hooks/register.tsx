@@ -21,10 +21,12 @@ const live = atom({ plugin: 'daily-tokens', key: 'live' } as const, null, { shap
 const call = atom({ plugin: 'daily-tokens', key: 'call' } as const, null, { shape: 'call-1' })
 const collapsed = atom({ plugin: 'daily-tokens', key: 'collapsed' } as const, false)
 
-const DEFAULT_SETTINGS: Settings = { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1 }
+const DEFAULT_SETTINGS: Settings = { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0 }
+// Monthly list prices of the Claude plans, as the pane offers them.
+const PLANS: [number, string][] = [[0, '未设置'], [20, 'Pro $20'], [100, 'Max 5x $100'], [200, 'Max 20x $200']]
 const STRIP_PERIODS = [1, 7, 30, 90]
 const STRIP_LABEL: Record<number, string> = { 1: '今日', 7: '近 1 周', 30: '近 1 月', 90: '近 3 月' }
-const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-2' })
+const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-3' })
 const SETTINGS_KEY = 'settings-1' // in $.store, shared by every session
 const RANGES = [7, 30, 90]
 
@@ -394,6 +396,7 @@ function cleanSettings(v: any): Settings {
     range: RANGES.includes(o.range) ? o.range : DEFAULT_SETTINGS.range,
     heatMetric: o.heatMetric === 'cost' ? 'cost' : 'tokens',
     stripPeriod: STRIP_PERIODS.includes(o.stripPeriod) ? o.stripPeriod : DEFAULT_SETTINGS.stripPeriod,
+    plan: PLANS.some(([v]) => v === o.plan) ? o.plan : DEFAULT_SETTINGS.plan,
   }
 }
 
@@ -965,6 +968,50 @@ function rankSvg(rows: RankRow[], W: number, color: string, total0?: number, max
 }
 
 
+// ---------------------------------------------------------------- strip fitting
+//
+// The strip is one line that truncates at its end, so on a narrow band the
+// last items (the cost, the limits) would be cut off. Instead, drop the least
+// important items first until the line fits.
+
+type StripPart = { key: string; label?: string; value: string; color?: string; note?: string; hot?: boolean }
+
+// Measured on desktop: a strip character is ~10.5 px (CJK ~18 px), and the
+// buttons, dot and gaps take ~200 px of a band about 13 px per column wide.
+// In the terminal a column is a character (CJK two) and the buttons ~16.
+function stripWidth(parts: StripPart[], isTerminal: boolean): number {
+  const ascii = isTerminal ? 1 : 10.5, cjk = isTerminal ? 2 : 18
+  const w = (str: string) => [...str].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? cjk : ascii), 0)
+  let n = w('● ')
+  parts.forEach((p, i) => {
+    if (i > 0) n += w(' · ')
+    if (p.label) n += w(`${p.label} `)
+    n += w(p.value)
+    if (p.note) n += w(` ${p.note}`)
+  })
+  return n
+}
+
+// Cut in this order: cache hit, speed, countdowns, context, then the 7d window.
+const STRIP_CUTS: ((ps: StripPart[]) => StripPart[])[] = [
+  ps => ps.filter(p => p.key !== 'hit'),
+  ps => ps.filter(p => p.key !== 'tps'),
+  ps => ps.map(p => (p.key === 'five_hour' || p.key === 'seven_day') && !p.hot ? { ...p, note: undefined } : p),
+  ps => ps.filter(p => p.key !== 'ctx'),
+  ps => ps.map(p => (p.key === 'five_hour' || p.key === 'seven_day') ? { ...p, note: undefined } : p),
+  ps => ps.filter(p => p.key !== 'seven_day'),
+]
+
+function fitStrip<P extends StripPart>(parts: P[], cols: number, isTerminal: boolean): P[] {
+  const room = isTerminal ? cols - 16 : cols * COL_PX - 200
+  let out = parts as StripPart[]
+  for (const cut of STRIP_CUTS) {
+    if (stripWidth(out, isTerminal) <= room) break
+    out = cut(out)
+  }
+  return out as P[]
+}
+
 // ---------------------------------------------------------------- hooks
 
 export const register: Register = on => {
@@ -1078,12 +1125,13 @@ export const register: Register = on => {
     // Wider than the base design: lay out at width/zoom and draw it zoom times
     // larger, so a wide window gets bigger type as well as longer bars.
     const zoom = cardW > CARD_BASE_W ? Math.min(CARD_MAX_ZOOM, cardW / CARD_BASE_W) : 1
-    const shown = isCollapsed
+    const full = isCollapsed
       ? parts
       : [
           ...(s ? [{ key: 'session', label: '本会话', value: `≈${fmtUsd(s.sessionCost)}`, color: '#C4A5FF' } as Part] : []),
           ...parts.filter(p => p.key === 'today' || p.key === 'err'),
         ]
+    const shown = fitStrip(full, cols, e.surface === 'terminal')
     const strip = (
       <Box key="strip" flexDirection="row" alignItems="center" gap={1}>
         <Box flexGrow={1} flexShrink={1} minWidth={0}>
@@ -1245,6 +1293,37 @@ export const register: Register = on => {
         {control as any}
       </Box>
     )
+    // Subscription value: what the usage would cost at API prices, against the
+    // plan's price. "用满" figures scale a window's spend by its percent used.
+    const planPrice = prefs.plan
+    const planName = PLANS.find(([v]) => v === planPrice)?.[1] ?? ''
+    const l5 = limits.find(l => l.kind === 'five_hour')
+    const l7 = limits.find(l => l.kind === 'seven_day')
+    const fullOf = (spend: WindowSpend | null | undefined, l: LimitRow | undefined) =>
+      spend && l && l.percentUsed >= 1 ? spend.cost / (l.percentUsed / 100) : null
+    const full5 = fullOf(s?.spend5h, l5)
+    const full7 = fullOf(s?.spend7d, l7)
+    const fullMonth = full7 !== null ? (full7 * 30) / 7 : null
+    const month30 = s?.ranges?.find(r => r.days === 30)?.cost ?? null
+    const times = (v: number | null) => (v !== null && planPrice > 0 ? `${(v / planPrice).toFixed(1)} 倍订阅费` : null)
+    const valueTile = (key: string, label: string, value: number | null, sub: string | null, sub2: string | null, accent?: boolean) => (
+      <Box
+        key={key}
+        flexDirection="column"
+        flexGrow={1}
+        minWidth={18}
+        paddingX={1}
+        paddingY={isRich ? 1 : 0}
+        borderStyle="round"
+        borderColor={accent ? '#8B5CF6' : '#3A3A3A'}
+      >
+        <Text size="caption" dimColor>{label}</Text>
+        <Text size="heading" weight="bold" color={accent ? '#C4A5FF' : '#10B981'} tabular>{value !== null ? `≈ ${fmtUsd(value)}` : '—'}</Text>
+        <Text size="caption" color={sub && planPrice > 0 ? '#C4A5FF' : undefined} dimColor={!(sub && planPrice > 0)} tabular>{sub ?? ' '}</Text>
+        <Text size="caption" dimColor tabular>{sub2 ?? ' '}</Text>
+      </Box>
+    )
+
     const rangeTile = (n: number, label: string, cost: number, tokens: number, requests: number, active: number) => (
       <Box
         key={`rt-${n}`}
@@ -1319,6 +1398,18 @@ export const register: Register = on => {
                 按{rangeName(rg.days)}日均推算：每月 ≈ {fmtUsd((rg.cost / rg.activeDays) * 30)}（每天都用）· ≈ {fmtUsd((rg.cost / rg.days) * 30)}（按实际使用频率）
               </Text>
             )}
+
+            {section('订阅价值', planPrice > 0 ? `${planName} / 月 · 按 API 标价折算` : '选择订阅方案，可算出是订阅费的几倍')}
+            {setRow('s-plan', '订阅方案', '按官方月费计算；价格如有变动请以官网为准', choices('plan', PLANS, planPrice, v => void changeSettings($, { plan: v })))}
+            <Box flexDirection="row" gap={1} flexWrap="wrap">
+              {valueTile('v-month', '近 1 月实际用量', month30, times(month30), 'API 等值，过去 30 天', true)}
+              {valueTile('v-full-month', '每月额度用满', fullMonth, times(fullMonth), full7 !== null ? `由周额度推算（×30/7）` : '等待周额度读数')}
+              {valueTile('v-full-week', '每周额度用满', full7, full7 !== null && planPrice > 0 ? `${((full7 / planPrice) * (30 / 7)).toFixed(1)} 倍（折成月）` : null, l7 && s?.spend7d ? `本周已用 ${Math.round(l7.percentUsed)}% ≈ ${fmtUsd(s.spend7d.cost)}` : '等待周额度读数')}
+              {valueTile('v-full-5h', '5 小时额度用满', full5, null, l5 && s?.spend5h ? `本窗口已用 ${Math.round(l5.percentUsed)}% ≈ ${fmtUsd(s.spend5h.cost)}` : '等待 5 小时额度读数')}
+            </Box>
+            <Text size="footnote" dimColor>
+              "用满"按本窗口已花的 API 等值除以已用百分比推算；窗口刚开始或用得很少时误差较大。额度按账户计算，若同一账户在其他设备上使用，这里只统计本机的用量，推算值会偏高。
+            </Text>
 
             {section('用量热力图 · 近 7 天', `按小时 · 颜色深浅 = ${prefs.heatMetric === 'cost' ? '费用' : 'tokens'} · 右侧为当天费用`)}
             {Svg ? (
