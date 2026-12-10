@@ -237,3 +237,26 @@ test('the strip leaves out the items the setting turns off', async ($, on) => {
   VALUES.collapsed = false
   VALUES.settings = prev
 })
+
+test('a card placed in the conversation draws the dashboard without settings', async ($, on) => {
+  seed(on)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'Placed', requestId: 'row-1', props: { id: 'card-x', plugin: 'daily-tokens' }, surface } as any)
+    expect((await ui.find({ type: 'Text', text: /^Claude 用量/ }))?.text).toContain('Claude 用量')
+    expect((await ui.find({ type: 'Text', text: '今日模型 · 2 个' }))?.text).toBe('今日模型 · 2 个')
+    expect(await ui.find({ type: 'Text', text: '设置' })).toBeFalsy()
+    await ui.unmount()
+  }
+})
+
+test('/tokens-card places a card in the conversation', async ($, on) => {
+  seed(on)
+  let placed = ''
+  on('ui.place', (_: unknown, e: any) => ((placed = e.id), { value: { isPlaced: true, requestId: 'r' } }))
+  on('session.info', () => ({ value: { transcriptPath: '' } }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 0 } } }))
+  on('state.set', () => ({ value: { isSet: true, version: 2 } }))
+  const r = await ($ as any).command.run({ command: 'tokens-card', args: '' })
+  expect(placed).toMatch(/^card-/)
+  expect(JSON.stringify(r)).toContain('实时用量卡')
+})
