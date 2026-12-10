@@ -17,6 +17,10 @@ export type ModelRow = {
   tokens: number
   cost: number
   isPriced: boolean
+  requests: number
+  /** Output and cache-read tokens, of `tokens`. */
+  output: number
+  cacheRead: number
 }
 
 export type HeatCell = {
@@ -82,6 +86,14 @@ export type Settings = {
   stripPeriod: number
   /** The subscription's monthly price in USD, for the value estimate; 0 when unset. */
   plan: number
+  /** The heat map's cell: an hour of the last 7 days, or a day of the last 3 months. */
+  heatGrain: 'hour' | 'day'
+  /** Which items the collapsed strip may show: tps, ctx, hit, five_hour, seven_day. */
+  stripItems: string[]
+  /** Pane sections hidden by the person (keys of SECTIONS). */
+  hidden: string[]
+  /** Whether the pane's settings section is unfolded. */
+  settingsOpen: boolean
 }
 
 export type Stats = {

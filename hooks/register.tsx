@@ -1,13 +1,17 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Call, CostParts, DayRow, LastCall, LimitRow, Live, ModelRow, Settings, Stats, TokenCounts, WindowSpend } from '../types'
+import type { Call, CostParts, DayRow, HeatCell, LastCall, LimitRow, Live, ModelRow, Settings, Stats, TokenCounts, WindowSpend } from '../types'
 
 // Claude usage at a glance: the account's 5-hour and weekly limits (as Claude
 // Code reports them), the context window, and token usage across every local
 // session (subagents included) priced at Anthropic's API list prices.
 
 const PANE = 'daily-tokens'
+// The same dashboard opened in the window's full seat, and as a small widget.
+const PANE_FULL = 'daily-tokens-full'
+const PANE_MINI = 'daily-tokens-mini'
+const PANE_IDS = [PANE, PANE_FULL, PANE_MINI]
 const TITLE = 'Claude 用量'
 const CHUNK = 4 * 1024 * 1024 - 1
 const BUCKET = 10 * 60 * 1000 // 10-minute buckets
@@ -16,17 +20,23 @@ const DAY = 24 * HOUR
 const SPAN: Record<string, number> = { five_hour: 5 * HOUR, seven_day: 7 * DAY }
 const LIMIT_NAME: Record<string, string> = { five_hour: '5 小时额度', seven_day: '每周额度', spend_limit: '消费额度' }
 
-const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-4' })
+const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-5' })
 const live = atom({ plugin: 'daily-tokens', key: 'live' } as const, null, { shape: 'live-1' })
 const call = atom({ plugin: 'daily-tokens', key: 'call' } as const, null, { shape: 'call-1' })
 const collapsed = atom({ plugin: 'daily-tokens', key: 'collapsed' } as const, false)
 
-const DEFAULT_SETTINGS: Settings = { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0 }
+const STRIP_ITEMS: [string, string][] = [['tps', '速度'], ['ctx', '上下文'], ['hit', '缓存'], ['five_hour', '5h'], ['seven_day', '7d']]
+// Pane sections the person may hide.
+const SECTIONS: [string, string][] = [['limits', '额度'], ['today', '今日'], ['estimate', '费用估算'], ['value', '订阅价值'], ['heat', '热力图'], ['trend', '趋势'], ['rank', '排行']]
+const DEFAULT_SETTINGS: Settings = {
+  openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
+  heatGrain: 'hour', stripItems: STRIP_ITEMS.map(([k]) => k), hidden: [], settingsOpen: true,
+}
 // Monthly list prices of the Claude plans, as the pane offers them.
 const PLANS: [number, string][] = [[0, '未设置'], [20, 'Pro $20'], [100, 'Max 5x $100'], [200, 'Max 20x $200']]
 const STRIP_PERIODS = [1, 7, 30, 90]
 const STRIP_LABEL: Record<number, string> = { 1: '今日', 7: '近 1 周', 30: '近 1 月', 90: '近 3 月' }
-const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-3' })
+const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-4' })
 const SETTINGS_KEY = 'settings-1' // in $.store, shared by every session
 const RANGES = [7, 30, 90]
 
@@ -153,9 +163,12 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   b.c.output += c.output
   b.requests += 1
   b.files.add(file)
-  const m = b.models.get(model) ?? { model, tokens: 0, cost: 0, isPriced }
+  const m = b.models.get(model) ?? { model, tokens: 0, cost: 0, isPriced, requests: 0, output: 0, cacheRead: 0 }
   m.tokens += tokens
   m.cost += cost
+  m.requests += 1
+  m.output += output
+  m.cacheRead += readT
   b.models.set(model, m)
   const project = projectOf(e, file)
   const pa = b.projects.get(project) ?? { tokens: 0, cost: 0, requests: 0, files: new Set<string>() }
@@ -233,9 +246,12 @@ const dayLabel = (date: string) => `${date.slice(5).replace('-', '/')} 周${WEEK
 
 function addModels(into: Map<string, ModelRow>, b: Bucket) {
   for (const m of b.models.values()) {
-    const r = into.get(m.model) ?? { model: m.model, tokens: 0, cost: 0, isPriced: m.isPriced }
+    const r = into.get(m.model) ?? { model: m.model, tokens: 0, cost: 0, isPriced: m.isPriced, requests: 0, output: 0, cacheRead: 0 }
     r.tokens += m.tokens
     r.cost += m.cost
+    r.requests += m.requests
+    r.output += m.output
+    r.cacheRead += m.cacheRead
     into.set(m.model, r)
   }
 }
@@ -397,6 +413,10 @@ function cleanSettings(v: any): Settings {
     heatMetric: o.heatMetric === 'cost' ? 'cost' : 'tokens',
     stripPeriod: STRIP_PERIODS.includes(o.stripPeriod) ? o.stripPeriod : DEFAULT_SETTINGS.stripPeriod,
     plan: PLANS.some(([v]) => v === o.plan) ? o.plan : DEFAULT_SETTINGS.plan,
+    heatGrain: o.heatGrain === 'day' ? 'day' : 'hour',
+    stripItems: Array.isArray(o.stripItems) ? STRIP_ITEMS.map(([k]) => k).filter(k => o.stripItems.includes(k)) : DEFAULT_SETTINGS.stripItems,
+    hidden: Array.isArray(o.hidden) ? SECTIONS.map(([k]) => k).filter(k => o.hidden.includes(k)) : [],
+    settingsOpen: typeof o.settingsOpen === 'boolean' ? o.settingsOpen : DEFAULT_SETTINGS.settingsOpen,
   }
 }
 
@@ -770,6 +790,11 @@ const SVG_MAX_H = 216
 let chartZoom = 1
 let lastChartH = 0
 
+// The drawn height of the chart fitChart() made last. The pane gives each Svg
+// this height, so its box keeps its size while a new source loads instead of
+// collapsing and moving what is below it.
+const drawnH = () => Math.round(lastChartH * chartZoom)
+
 function fitChart(width: number, make: (W: number) => string): string {
   chartZoom = Math.max(1, Math.min(CHART_MAX_ZOOM, width / CHART_BASE_W))
   let svg = make(Math.round(width / chartZoom))
@@ -915,17 +940,132 @@ function trendSvg(daysIn: DayRow[], W: number): string {
   return chartSvg(W, H, body, tips, `.col:hover{fill-opacity:0.06}`)
 }
 
+// One cell per day for the days given (oldest first, today last): columns are
+// weeks starting Monday, rows weekdays, as a contribution calendar.
+function calendarSvg(days: DayRow[], W: number, metric: 'tokens' | 'cost' = 'tokens'): string {
+  const val = (d: DayRow) => (metric === 'cost' ? d.cost : d.tokens)
+  const fmtV = (v: number) => (metric === 'cost' ? fmtUsd(v) : fmtTokens(v))
+  const wdOf = (date: string) => (new Date(`${date}T12:00:00`).getDay() + 6) % 7
+  const lead = days.length ? wdOf(days[0]!.date) : 0
+  const cols = Math.ceil((lead + days.length) / 7)
+  const labelW = 26, top = 18, gap = 3
+  const cellW = (W - labelW - gap * (cols - 1)) / cols
+  const cellH = Math.max(12, Math.min(18, cellW))
+  const gridH = 7 * cellH + 6 * gap
+  const H = Math.round(Math.max(top + gridH + 34, tipHeight(4, true) + 8))
+  const max = Math.max(1e-9, ...days.map(val))
+  const used = days.filter(d => d.requests > 0)
+  const avg = used.reduce((a, d) => a + val(d), 0) / Math.max(1, used.length)
+  let body = ''
+  const tips: Tip[] = []
+  ;['一', '三', '五', '日'].forEach(w => {
+    const r = '一二三四五六日'.indexOf(w)
+    body += `<text x="0" y="${(top + r * (cellH + gap) + cellH / 2 + 4).toFixed(1)}" fill="${T_DIM}">${w}</text>`
+  })
+  let lastMonth = ''
+  days.forEach((d, i) => {
+    const pos = lead + i
+    const col = Math.floor(pos / 7), row = pos % 7
+    const x = labelW + col * (cellW + gap), y = top + row * (cellH + gap)
+    const month = d.date.slice(5, 7)
+    if (month !== lastMonth && row <= 3) {
+      body += `<text x="${f1(x)}" y="11" fill="${T_DIM}">${Number(month)}月</text>`
+      lastMonth = month
+    } else if (month !== lastMonth && lastMonth === '') lastMonth = month
+    const isToday = i === days.length - 1
+    const v = val(d)
+    const level = v > 0 ? Math.max(1, Math.ceil(Math.sqrt(v / max) * 5)) : 0
+    const attrs = `x="${f1(x)}" y="${f1(y)}" width="${f1(cellW)}" height="${f1(cellH)}" rx="3"`
+    const ring = isToday ? ` stroke="${ACCENT}" stroke-width="1.5"` : ''
+    if (d.requests > 0) {
+      const id = tips.length
+      body += `<rect id="h${id}" class="hv cell" ${attrs} fill="${HEAT[Math.min(5, level)]}"${ring}/>`
+      tips.push({
+        x: x + cellW / 2, top: y, bottom: y + cellH, side: cellW / 2,
+        title: `${dayLabel(d.date)}${isToday ? '（今天）' : ''}`,
+        rows: [
+          { label: 'API 等值', value: `≈ ${fmtUsd(d.cost)}` },
+          { label: 'Tokens', value: fmtTokens(d.tokens) },
+          { label: '请求', value: `${d.requests} 次` },
+          { label: '缓存读取', value: fmtTokens(d.t.cacheRead) },
+        ],
+        note: avg > 0 ? `是活跃日均的 ${Math.round((v / avg) * 100)}%` : undefined,
+      })
+    } else {
+      body += `<rect ${attrs} fill="${HEAT[0]}"${ring}/>`
+    }
+  })
+  const ly = top + gridH + 22
+  body += `<text x="${labelW}" y="${ly}" fill="${T_DIM}">少</text>`
+  HEAT.forEach((c, i) => (body += `<rect x="${labelW + 16 + i * 15}" y="${ly - 9}" width="11" height="11" rx="2.5" fill="${c}"/>`))
+  body += `<text x="${labelW + 16 + HEAT.length * 15 + 3}" y="${ly}" fill="${T_DIM}">多</text>`
+  const peak = days.reduce((a, d) => (val(d) > val(a) ? d : a), days[0]!)
+  if (peak && val(peak) > 0) {
+    body += `<text x="${W}" y="${ly}" text-anchor="end" fill="${T_DIM}">活跃 ${used.length} / ${days.length} 天 · 峰值 ${esc(dayLabel(peak.date))} ${fmtV(val(peak))}</text>`
+  }
+  return chartSvg(W, H, body, tips, `.cell{transition:filter .1s}.cell:hover{filter:brightness(1.3);stroke:${T_FG};stroke-width:1.5}`)
+}
+
+// Today's 24 hours as bars of the chosen measure; hours to come are dashed.
+function hourSvg(row: HeatCell[], W: number, now: number, metric: 'tokens' | 'cost' = 'cost'): string {
+  const val = (c: HeatCell) => (metric === 'cost' ? c.cost : c.tokens)
+  const fmtV = (v: number) => (metric === 'cost' ? fmtUsd(v) : fmtTokens(v))
+  const left = 46, top = 12, bottom = 22
+  const H = Math.max(150, tipHeight(4, true) + 8)
+  const plotW = W - left, plotH = H - top - bottom
+  const slot = plotW / 24, barW = Math.max(3, slot * 0.66)
+  const max = Math.max(1e-9, ...row.map(val))
+  const total = row.reduce((a, c) => a + val(c), 0)
+  const nowHour = new Date(now).getHours()
+  let body = ''
+  const tips: Tip[] = []
+  for (const f of [0, 0.5, 1]) {
+    const y = top + plotH - f * plotH
+    body += `<line x1="${left}" x2="${W}" y1="${f1(y)}" y2="${f1(y)}" stroke="${T_LINE}"${f > 0 ? ' stroke-dasharray="3 3"' : ''}/>`
+    body += `<text x="${left - 6}" y="${f1(y + 4)}" text-anchor="end" fill="${T_DIM}">${f === 0 ? '0' : fmtV(max * f)}</text>`
+  }
+  row.forEach((c, h) => {
+    const cx = left + h * slot + slot / 2
+    if (h % 3 === 0 || h === nowHour) {
+      body += `<text x="${f1(cx)}" y="${H - 6}" text-anchor="middle" fill="${h === nowHour ? ACCENT : T_DIM}"${h === nowHour ? ' font-weight="700"' : ''}>${h}</text>`
+    }
+    if (h > nowHour) {
+      body += `<line x1="${f1(cx - barW / 2)}" x2="${f1(cx + barW / 2)}" y1="${top + plotH - 1}" y2="${top + plotH - 1}" stroke="#3A3A3A" stroke-dasharray="2 2"/>`
+      return
+    }
+    const bh = (val(c) / max) * plotH
+    if (bh > 0) body += `<rect x="${f1(cx - barW / 2)}" y="${f1(top + plotH - bh)}" width="${f1(barW)}" height="${f1(Math.max(1.5, bh))}" rx="2" fill="${h === nowHour ? ACCENT : '#E07A52'}" fill-opacity="${h === nowHour ? 1 : 0.8}"/>`
+    if (c.requests > 0) {
+      const id = tips.length
+      body += `<rect id="h${id}" class="hv col" x="${f1(left + h * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" fill="#FFFFFF" fill-opacity="0"/>`
+      tips.push({
+        x: cx, top, bottom: top + plotH, side: slot / 2,
+        title: `今天 ${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00${h === nowHour ? '（进行中）' : ''}`,
+        rows: [
+          { label: 'API 等值', value: `≈ ${fmtUsd(c.cost)}` },
+          { label: 'Tokens', value: fmtTokens(c.tokens) },
+          { label: '请求', value: `${c.requests} 次` },
+          { label: '占今天', value: `${Math.round((val(c) / Math.max(1e-9, total)) * 100)}%` },
+        ],
+        note: c.requests > 0 ? `每次请求 ≈ ${fmtUsd(c.cost / c.requests)}` : undefined,
+      })
+    }
+  })
+  return chartSvg(W, H, body, tips, `.col:hover{fill-opacity:0.06}`)
+}
+
 // A long ranking goes in several Svgs of RANK_CHUNK rows, each short enough to
 // draw at full width (see SVG_MAX_H); shares are of the whole list.
 const RANK_CHUNK = 5
 
-function rankCharts(rows: RankRow[], width: number, color: string): string[] {
+function rankCharts(rows: RankRow[], width: number, color: string): { src: string; h: number }[] {
   const total = Math.max(1e-9, rows.reduce((a, r) => a + r.cost, 0))
   const max = Math.max(1e-9, ...rows.map(r => r.cost))
-  const out: string[] = []
+  const out: { src: string; h: number }[] = []
   for (let i = 0; i < rows.length; i += RANK_CHUNK) {
     const part = rows.slice(i, i + RANK_CHUNK)
-    out.push(fitChart(width, W => rankSvg(part, W, color, total, max)))
+    const src = fitChart(width, W => rankSvg(part, W, color, total, max))
+    out.push({ src, h: drawnH() })
   }
   return out
 }
@@ -1128,7 +1268,7 @@ export const register: Register = on => {
     // larger, so a wide window gets bigger type as well as longer bars.
     const zoom = cardW > CARD_BASE_W ? Math.min(CARD_MAX_ZOOM, cardW / CARD_BASE_W) : 1
     const full = isCollapsed
-      ? parts
+      ? parts.filter(p => !STRIP_ITEMS.some(([k]) => k === p.key) || prefs.stripItems.includes(p.key))
       : [
           ...(s ? [{ key: 'session', label: '本会话', value: `≈${fmtUsd(s.sessionCost)}`, color: '#C4A5FF' } as Part] : []),
           ...parts.filter(p => p.key === 'today' || p.key === 'err'),
@@ -1183,7 +1323,8 @@ export const register: Register = on => {
   })
 
   // ---- the dashboard pane
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+  on('ui.render', { component: 'Pane' }, async ($, e, next) => {
+    if (!PANE_IDS.includes(e.requestId)) return next(e)
     const s = await read($, stats)
     const lv = await read($, live)
     const el = $.ui.resolve(e)
@@ -1277,12 +1418,45 @@ export const register: Register = on => {
     const todayModel = new Map((s?.models ?? []).map(m => [m.model, m]))
     const projects = rg?.projects ?? []
     const models = rg?.models ?? []
+    const hidden = new Set(prefs.hidden)
+    const shows = (k: string) => !hidden.has(k)
+    const isFull = e.requestId === PANE_FULL
+    const isWidget = (e.props as any)?.placement === 'widget'
+    const toggleIn = (list: string[], k: string) => (list.includes(k) ? list.filter(x => x !== k) : [...list, k])
+
+    // ---- today, against yesterday and the 7 days before
+    const todayCost = s ? totalOf(s.cost) : 0
+    const todayTokens = s ? totalOf(s.tokens) : 0
+    const yest = s && s.days.length >= 2 ? s.days[s.days.length - 2]! : null
+    const before = s ? s.days.slice(-8, -1).filter(d => d.requests > 0) : []
+    const avg7 = before.length ? before.reduce((a, d) => a + d.cost, 0) / before.length : null
+    const todayHours = s?.heat?.[s.heat.length - 1] ?? []
+    const peakHour = todayHours.reduce((best, c, h) => (c.cost > (todayHours[best]?.cost ?? 0) ? h : best), 0)
+    const compare = (label: string, base: number | null) => {
+      if (base === null || base <= 0) return <Text size="footnote" dimColor>{label} —</Text>
+      const d = ((todayCost - base) / base) * 100
+      return (
+        <Text size="footnote" tabular>
+          <Text dimColor>{label} </Text>
+          <Text color={d > 0 ? '#F59E0B' : '#10B981'} weight="semibold">{d > 0 ? '▲' : '▼'} {Math.abs(Math.round(d))}%</Text>
+          <Text dimColor> （{fmtUsd(base)}）</Text>
+        </Text>
+      )
+    }
 
     // A row of choice buttons; the chosen one is marked.
     const choices = <V,>(key: string, options: [V, string][], current: V, pick: (v: V) => void) => (
       <Box key={key} flexDirection="row" gap={1} flexWrap="wrap">
         {options.map(([v, label]) => (
           <Button key={`${key}-${String(v)}`} label={v === current ? `● ${label}` : label} onPress={() => pick(v)} />
+        ))}
+      </Box>
+    )
+    // Buttons that each switch one item of a list on or off.
+    const toggles = (key: string, options: [string, string][], isOn: (k: string) => boolean, flip: (k: string) => void) => (
+      <Box key={key} flexDirection="row" gap={1} flexWrap="wrap">
+        {options.map(([k, label]) => (
+          <Button key={`${key}-${k}`} label={isOn(k) ? `● ${label}` : `○ ${label}`} onPress={() => flip(k)} />
         ))}
       </Box>
     )
@@ -1344,19 +1518,62 @@ export const register: Register = on => {
       </Box>
     )
 
+    // ---- the widget: a glance, with a way back to the whole dashboard
+    if (isWidget) {
+      return (
+        <Box flexDirection="column" gap={1} padding={1}>
+          {limits.map(l => (
+            <Text key={`w-${l.kind}`} tabular>
+              <Text dimColor>{l.kind === 'five_hour' ? '5h ' : l.kind === 'seven_day' ? '7d ' : `${l.kind} `}</Text>
+              <Text color={levelColor(l.percentUsed)} bold>{miniBar(l.percentUsed, 8)} {Math.round(l.percentUsed)}%</Text>
+            </Text>
+          ))}
+          {s && (
+            <Text tabular>
+              <Text dimColor>今日 </Text>
+              <Text color="#10B981" bold>≈ {fmtUsd(todayCost)}</Text>
+              <Text dimColor> · {fmtTokens(todayTokens)}</Text>
+            </Text>
+          )}
+          {s && <Text size="caption" dimColor tabular>本会话 ≈ {fmtUsd(s.sessionCost)} · {s.requests} 次请求</Text>}
+          <Button key="w-open" label="打开详情" onPress={() => $.ui.open({ id: PANE, title: TITLE })} />
+        </Box>
+      )
+    }
+
     return (
       <Box flexDirection="column" gap={1} padding={1}>
-        {section('设置', '所有会话共用')}
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
+          <Text size="caption" dimColor>{s ? `${fmtClock(s.updatedAt)} 更新` : '统计中…'}</Text>
+          <Box flexDirection="row" gap={1} flexWrap="wrap">
+            {isFull ? (
+              <Button key="h-unfull" label="退出全屏" onPress={() => $.ui.close({ id: PANE_FULL })} />
+            ) : (
+              <Button key="h-full" label="全屏" onPress={() => $.ui.open({ id: PANE_FULL, title: TITLE, placement: 'full', closeOnEscape: true })} />
+            )}
+            <Button key="h-mini" label="小窗" onPress={() => $.ui.open({ id: PANE_MINI, title: 'Claude 用量 · 小窗', placement: 'widget' })} />
+            <Button key="h-refresh" label="刷新" onPress={() => void refresh($).catch(() => {})} />
+          </Box>
+        </Box>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1}>
+          <Text weight="semibold">设置</Text>
+          <Button key="s-fold" label={prefs.settingsOpen ? '收起 ⌃' : '展开 ⌄'} onPress={() => void changeSettings($, { settingsOpen: !prefs.settingsOpen })} />
+        </Box>
+        {prefs.settingsOpen && (
         <Box flexDirection="column" gap={1} paddingX={1} paddingY={isRich ? 1 : 0} borderStyle="round" borderColor="#3A3A3A">
           {setRow('s-open', '启动时打开详情', '新会话开始时自动打开这个面板', choices('open', [[false, '关'], [true, '开']] as [boolean, string][], prefs.openOnStart, v => void changeSettings($, { openOnStart: v })))}
           {setRow('s-band', '输入框上方卡片', '关闭后不显示卡片和状态条，可用 /tokens 打开面板', choices('band', [[true, '显示'], [false, '隐藏']] as [boolean, string][], prefs.showBand, v => void changeSettings($, { showBand: v })))}
           {setRow('s-range', '默认范围', '趋势与排行显示的时间范围', choices('range2', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v })))}
           {setRow('s-heat', '热力图颜色', '颜色深浅代表 tokens 还是费用', choices('heat', [['tokens', 'Tokens'], ['cost', '费用']] as ['tokens' | 'cost', string][], prefs.heatMetric, v => void changeSettings($, { heatMetric: v })))}
           {setRow('s-strip', '状态条费用', '输入框上方状态条里显示哪段时间的费用', choices('strip', STRIP_PERIODS.map(n => [n, STRIP_LABEL[n]!] as [number, string]), prefs.stripPeriod, v => void changeSettings($, { stripPeriod: v })))}
+          {setRow('s-items', '状态条项目', '收起时状态条显示哪些指标（窗口太窄时仍会自动省略）', toggles('items', STRIP_ITEMS, k => prefs.stripItems.includes(k), k => void changeSettings($, { stripItems: toggleIn(prefs.stripItems, k) })))}
+          {setRow('s-grain', '热力图格子', '一格一小时（近 7 天），或一格一天（近 3 月）', choices('grain', [['hour', '一小时'], ['day', '一天']] as ['hour' | 'day', string][], prefs.heatGrain, v => void changeSettings($, { heatGrain: v })))}
+          {setRow('s-sections', '显示区块', '详情面板里显示哪些部分', toggles('sections', SECTIONS, k => !hidden.has(k), k => void changeSettings($, { hidden: toggleIn(prefs.hidden, k) })))}
         </Box>
+        )}
 
-        {limits.length > 0 && section('订阅额度', lv ? `${fmtClock(lv.updatedAt)} 读取` : undefined)}
-        {limits.length > 0 && (
+        {shows('limits') && limits.length > 0 && section('订阅额度', lv ? `${fmtClock(lv.updatedAt)} 读取` : undefined)}
+        {shows('limits') && limits.length > 0 && (
           <Box flexDirection="row" gap={1} flexWrap="wrap">
             {limits.map(limitCard)}
           </Box>
@@ -1366,41 +1583,104 @@ export const register: Register = on => {
           <Text dimColor>正在统计近 3 个月用量…（首次需要读取全部会话记录）</Text>
         ) : (
           <Box flexDirection="column" gap={1}>
-            {/* ---- today headline */}
-            {section('今日', s.date)}
-            <Box flexDirection="row" gap={3} flexWrap="wrap" alignItems="flex-end">
-              <Box flexDirection="column">
-                <Text size="caption" dimColor>总用量</Text>
-                <Text size="title" weight="bold" tabular>{fmtTokens(totalOf(s.tokens))}</Text>
-              </Box>
-              <Box flexDirection="column">
-                <Text size="caption" dimColor>API 等值估算</Text>
-                <Text size="title" weight="bold" color="#10B981" tabular>≈ {fmtUsd(totalOf(s.cost))}</Text>
-              </Box>
-              <Box flexDirection="column">
-                <Text size="caption" dimColor>本会话</Text>
-                <Text size="heading" weight="semibold" tabular>{fmtUsd(s.sessionCost)} · {fmtTokens(s.sessionTokens)}</Text>
-              </Box>
-            </Box>
-            <Text size="footnote" dimColor>
-              {s.requests} 次请求 · {s.sessions} 个会话记录（含子代理） · 缓存命中率{' '}
-              {Math.round((s.tokens.cacheRead / Math.max(1, s.tokens.input + s.tokens.cacheWrite + s.tokens.cacheRead)) * 100)}%
-            </Text>
-            <Box flexDirection="row" gap={1} flexWrap="wrap">
-              {KINDS.map(k => tile(k, s))}
-            </Box>
+            {/* ---- today */}
+            {shows('today') && (
+              <Box flexDirection="column" gap={1}>
+                {section('今日', s.date)}
+                <Box flexDirection="row" gap={3} flexWrap="wrap" alignItems="flex-end">
+                  <Box flexDirection="column">
+                    <Text size="caption" dimColor>总用量</Text>
+                    <Text size="title" weight="bold" tabular>{fmtTokens(todayTokens)}</Text>
+                  </Box>
+                  <Box flexDirection="column">
+                    <Text size="caption" dimColor>API 等值估算</Text>
+                    <Text size="title" weight="bold" color="#10B981" tabular>≈ {fmtUsd(todayCost)}</Text>
+                  </Box>
+                  <Box flexDirection="column">
+                    <Text size="caption" dimColor>本会话</Text>
+                    <Text size="heading" weight="semibold" tabular>{fmtUsd(s.sessionCost)} · {fmtTokens(s.sessionTokens)}</Text>
+                  </Box>
+                  <Box flexDirection="column">
+                    {compare('比昨天', yest ? yest.cost : null)}
+                    {compare('比前 7 天日均', avg7)}
+                  </Box>
+                </Box>
+                <Text size="footnote" dimColor tabular>
+                  {s.requests} 次请求 · {s.sessions} 个会话记录（含子代理） · 缓存命中率{' '}
+                  {Math.round((s.tokens.cacheRead / Math.max(1, s.tokens.input + s.tokens.cacheWrite + s.tokens.cacheRead)) * 100)}%
+                  {s.requests > 0 ? ` · 每次请求 ≈ ${fmtUsd(todayCost / s.requests)}` : ''}
+                  {todayTokens > 0 ? ` · 输出占 ${((s.tokens.output / todayTokens) * 100).toFixed(1)}%` : ''}
+                  {todayHours[peakHour] && todayHours[peakHour]!.cost > 0 ? ` · 最忙 ${String(peakHour).padStart(2, '0')}:00` : ''}
+                </Text>
+                <Box flexDirection="row" gap={1} flexWrap="wrap">
+                  {KINDS.map(k => tile(k, s))}
+                </Box>
 
-            {section('费用估算', 'API 标价等值 · 日均按有用量的天数计')}
-            <Box flexDirection="row" gap={1} flexWrap="wrap">
+                <Text weight="semibold">每小时 · 今天</Text>
+                {Svg ? (
+                  (() => {
+                    const src = fitChart(chartW, W => hourSvg(todayHours, W, now, prefs.heatMetric === 'tokens' ? 'tokens' : 'cost'))
+                    return <Svg source={src} width={chartW} height={drawnH()} alt="今天每小时的用量" isInteractive />
+                  })()
+                ) : (
+                  <Text mono tabular>
+                    {todayHours.map(c => (c.tokens > 0 ? '▁▂▃▄▅▆▇█'[Math.min(7, Math.floor(Math.sqrt(c.tokens / Math.max(1, ...todayHours.map(x => x.tokens))) * 7.99))] : '·')).join('')}
+                  </Text>
+                )}
+
+                <Text weight="semibold">今日模型 · {s.models.length} 个</Text>
+                {s.models.length === 0 ? (
+                  <Text dimColor>今天还没有用量。</Text>
+                ) : Svg ? (
+                  <Box flexDirection="column">
+                    {rankCharts(
+                      s.models.map(m => ({
+                        name: m.model.replace(/^claude-/, ''),
+                        mark: m.isPriced ? undefined : '*',
+                        cost: m.cost,
+                        tokens: m.tokens,
+                        tip: [
+                          { label: 'API 等值', value: `≈ ${fmtUsd(m.cost)}` },
+                          { label: 'Tokens', value: fmtTokens(m.tokens) },
+                          { label: '请求', value: m.requests ? `${m.requests} 次` : '—' },
+                          { label: '输出', value: fmtTokens(m.output ?? 0) },
+                          { label: '缓存读取', value: fmtTokens(m.cacheRead ?? 0) },
+                          { label: '每次请求', value: m.requests ? `≈ ${fmtUsd(m.cost / m.requests)}` : '—' },
+                        ],
+                        note: m.isPriced ? undefined : '未知模型，按 Opus 5.5 标价估算',
+                      })),
+                      chartW,
+                      '#6B8AFD',
+                    ).map((c, i) => (
+                      <Svg key={`tm-${i}`} source={c.src} width={chartW} height={c.h} alt="今天各模型的用量" isInteractive />
+                    ))}
+                  </Box>
+                ) : (
+                  <Box flexDirection="column">
+                    {s.models.map(m => (
+                      <Box key={`tm-${m.model}`} flexDirection="row" justifyContent="space-between">
+                        <Text mono>{m.model}{m.isPriced ? '' : ' *'}</Text>
+                        <Text tabular>{m.requests ?? 0} 次 · {fmtTokens(m.tokens)} · <Text color="#10B981" bold>{fmtUsd(m.cost)}</Text></Text>
+                      </Box>
+                    ))}
+                  </Box>
+                )}
+              </Box>
+            )}
+
+            {shows('estimate') && section('费用估算', 'API 标价等值 · 日均按有用量的天数计')}
+            {shows('estimate') && <Box flexDirection="row" gap={1} flexWrap="wrap">
               {rangeTile(1, '今日', totalOf(s.cost), totalOf(s.tokens), s.requests, 1)}
               {(s.ranges ?? []).map(r => rangeTile(r.days, rangeName(r.days), r.cost, r.tokens, r.requests, r.activeDays))}
-            </Box>
-            {rg && rg.activeDays > 0 && (
+            </Box>}
+            {shows('estimate') && rg && rg.activeDays > 0 && (
               <Text size="footnote" dimColor tabular>
                 按{rangeName(rg.days)}日均推算：每月 ≈ {fmtUsd((rg.cost / rg.activeDays) * 30)}（每天都用）· ≈ {fmtUsd((rg.cost / rg.days) * 30)}（按实际使用频率）
               </Text>
             )}
 
+            {shows('value') && (
+              <Box flexDirection="column" gap={1}>
             {section('订阅价值', planPrice > 0 ? `${planName} / 月 · 按 API 标价折算` : '选择订阅方案，可算出是订阅费的几倍')}
             {setRow('s-plan', '订阅方案', '按官方月费计算；价格如有变动请以官网为准', choices('plan', PLANS, planPrice, v => void changeSettings($, { plan: v })))}
             <Box flexDirection="row" gap={1} flexWrap="wrap">
@@ -1412,31 +1692,64 @@ export const register: Register = on => {
             <Text size="footnote" dimColor>
               "用满"按本窗口已花的 API 等值除以已用百分比推算；窗口刚开始或用得很少时误差较大。额度按账户计算，若同一账户在其他设备上使用，这里只统计本机的用量，推算值会偏高。
             </Text>
-
-            {section('用量热力图 · 近 7 天', `按小时 · 颜色深浅 = ${prefs.heatMetric === 'cost' ? '费用' : 'tokens'} · 右侧为当天费用`)}
-            {Svg ? (
-              <Svg source={fitChart(chartW, W => heatSvg(s, W, now, prefs.heatMetric))} width={chartW} alt="近 7 天每小时 tokens 热力图" isInteractive />
-            ) : (
-              <Box flexDirection="column">
-                {s.heat.map((row, d) => {
-                  const max = Math.max(1, ...s.heat.flat().map(c => c.tokens))
-                  return (
-                    <Text key={`hr-${d}`} mono tabular>
-                      {dayLabel(s.heatDays[d]!)} {row.map(c => (c.tokens > 0 ? '░▒▓█'[Math.min(3, Math.floor(Math.sqrt(c.tokens / max) * 4))] : '·')).join('')}
-                    </Text>
-                  )
-                })}
               </Box>
             )}
 
-            <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1} gap={1} flexWrap="wrap">
+            {shows('heat') && (
+              <Box flexDirection="column" gap={1}>
+                <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1} gap={1} flexWrap="wrap">
+                  <Text weight="semibold">{prefs.heatGrain === 'day' ? '用量热力图 · 近 3 月' : '用量热力图 · 近 7 天'}</Text>
+                  <Box flexDirection="row" gap={1} flexWrap="wrap">
+                    {choices('grain2', [['hour', '一格一小时'], ['day', '一格一天']] as ['hour' | 'day', string][], prefs.heatGrain, v => void changeSettings($, { heatGrain: v }))}
+                    {choices('heatm', [['tokens', 'Tokens'], ['cost', '费用']] as ['tokens' | 'cost', string][], prefs.heatMetric, v => void changeSettings($, { heatMetric: v }))}
+                  </Box>
+                </Box>
+                {Svg ? (
+                  (() => {
+                    const src = prefs.heatGrain === 'day'
+                      ? fitChart(chartW, W => calendarSvg(s.days, W, prefs.heatMetric))
+                      : fitChart(chartW, W => heatSvg(s, W, now, prefs.heatMetric))
+                    return <Svg source={src} width={chartW} height={drawnH()} alt={prefs.heatGrain === 'day' ? '近 3 个月每天的用量热力图' : '近 7 天每小时的用量热力图'} isInteractive />
+                  })()
+                ) : prefs.heatGrain === 'day' ? (
+                  <Box flexDirection="column">
+                    {'一二三四五六日'.split('').map((w, r) => {
+                      const lead = (new Date(`${s.days[0]!.date}T12:00:00`).getDay() + 6) % 7
+                      const max = Math.max(1, ...s.days.map(d => d.tokens))
+                      const cells: string[] = []
+                      for (let pos = r; pos < lead + s.days.length; pos += 7) {
+                        const d = s.days[pos - lead]
+                        cells.push(!d ? ' ' : d.tokens > 0 ? '░▒▓█'[Math.min(3, Math.floor(Math.sqrt(d.tokens / max) * 4))]! : '·')
+                      }
+                      return <Text key={`cal-${w}`} mono>{w} {cells.join('')}</Text>
+                    })}
+                  </Box>
+                ) : (
+                  <Box flexDirection="column">
+                    {s.heat.map((row, d) => {
+                      const max = Math.max(1, ...s.heat.flat().map(c => c.tokens))
+                      return (
+                        <Text key={`hr-${d}`} mono tabular>
+                          {dayLabel(s.heatDays[d]!)} {row.map(c => (c.tokens > 0 ? '░▒▓█'[Math.min(3, Math.floor(Math.sqrt(c.tokens / max) * 4))] : '·')).join('')}
+                        </Text>
+                      )
+                    })}
+                  </Box>
+                )}
+              </Box>
+            )}
+
+            {(shows('trend') || shows('rank')) && <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1} gap={1} flexWrap="wrap">
               <Text weight="semibold">范围</Text>
               {choices('range', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v }))}
-            </Box>
-            {section(`每日趋势 · ${rangeName(rangeDays)}`, rg ? `合计 ≈ ${fmtUsd(rg.cost)} · 活跃 ${rg.activeDays} 天 · 日均 ≈ ${fmtUsd(rg.cost / Math.max(1, rg.activeDays))}` : undefined)}
-            {Svg ? (
+            </Box>}
+            {shows('trend') && section(`每日趋势 · ${rangeName(rangeDays)}`, rg ? `合计 ≈ ${fmtUsd(rg.cost)} · 活跃 ${rg.activeDays} 天 · 日均 ≈ ${fmtUsd(rg.cost / Math.max(1, rg.activeDays))}` : undefined)}
+            {!shows('trend') ? null : Svg ? (
               <Box flexDirection="column" gap={1}>
-                <Svg source={fitChart(chartW, W => trendSvg(shownDays, W))} width={chartW} alt={`${rangeName(rangeDays)}每日 API 等值费用，按类型堆叠`} isInteractive />
+                {(() => {
+                  const src = fitChart(chartW, W => trendSvg(shownDays, W))
+                  return <Svg source={src} width={chartW} height={drawnH()} alt={`${rangeName(rangeDays)}每日 API 等值费用，按类型堆叠`} isInteractive />
+                })()}
                 <Text size="caption" dimColor>
                   {KINDS.map(k => (
                     <Text key={`lg-${k}`}>
@@ -1453,8 +1766,8 @@ export const register: Register = on => {
               </Box>
             )}
 
-            {section(`项目排行 · ${rangeName(rangeDays)}`, `${projects.length} 个项目`)}
-            {projects.length === 0 ? (
+            {shows('rank') && section(`项目排行 · ${rangeName(rangeDays)}`, `${projects.length} 个项目`)}
+            {!shows('rank') ? null : projects.length === 0 ? (
               <Text dimColor>这段时间还没有用量。</Text>
             ) : Svg ? (
               <Box flexDirection="column">
@@ -1473,8 +1786,8 @@ export const register: Register = on => {
                   })),
                   chartW,
                   ACCENT,
-                ).map((src, i) => (
-                  <Svg key={`rank-${i}`} source={src} width={chartW} alt={`${rangeName(rangeDays)}各项目的 API 等值费用排行`} isInteractive />
+                ).map((c, i) => (
+                  <Svg key={`rank-${i}`} source={c.src} width={chartW} height={c.h} alt={`${rangeName(rangeDays)}各项目的 API 等值费用排行`} isInteractive />
                 ))}
               </Box>
             ) : (
@@ -1488,8 +1801,8 @@ export const register: Register = on => {
               </Box>
             )}
 
-            {section(`模型 · ${rangeName(rangeDays)}`)}
-            {models.length === 0 ? (
+            {shows('rank') && section(`模型 · ${rangeName(rangeDays)}`)}
+            {!shows('rank') ? null : models.length === 0 ? (
               <Text dimColor>这段时间还没有用量。</Text>
             ) : Svg ? (
               <Box flexDirection="column">
@@ -1503,13 +1816,15 @@ export const register: Register = on => {
                       { label: 'API 等值', value: `≈ ${fmtUsd(m.cost)}` },
                       { label: '今天', value: todayModel.get(m.model) ? `≈ ${fmtUsd(todayModel.get(m.model)!.cost)}` : '—' },
                       { label: 'Tokens', value: fmtTokens(m.tokens) },
+                      { label: '请求', value: m.requests ? `${m.requests} 次` : '—' },
+                      { label: '每次请求', value: m.requests ? `≈ ${fmtUsd(m.cost / m.requests)}` : '—' },
                     ],
                     note: m.isPriced ? undefined : '未知模型，按 Opus 5.5 标价估算',
                   })),
                   chartW,
                   '#6B8AFD',
-                ).map((src, i) => (
-                  <Svg key={`rank-${i}`} source={src} width={chartW} alt={`${rangeName(rangeDays)}各模型的 API 等值费用`} isInteractive />
+                ).map((c, i) => (
+                  <Svg key={`rank-${i}`} source={c.src} width={chartW} height={c.h} alt={`${rangeName(rangeDays)}各模型的 API 等值费用`} isInteractive />
                 ))}
               </Box>
             ) : (
@@ -1528,7 +1843,6 @@ export const register: Register = on => {
                 {fmtClock(s.updatedAt)} 更新 · 费用按 Anthropic API 标价估算，不是订阅实际扣费
                 {models.some(m => !m.isPriced) ? ' · * 未知模型按 Opus 5.5 计' : ''}
               </Text>
-              <Button key="refresh" label="刷新" onPress={() => refresh($)} />
             </Box>
             {s.error && <Text color="red">出错：{s.error}</Text>}
           </Box>

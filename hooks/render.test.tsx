@@ -11,8 +11,8 @@ const S = {
   tokens: { input: 1200, cacheWrite: 45000, cacheRead: 720000, output: 5600 },
   cost: { input: 0.01, cacheWrite: 0.36, cacheRead: 0.14, output: 0.11 },
   models: [
-    { model: 'claude-opus-5-5', tokens: 700000, cost: 0.55, isPriced: true },
-    { model: 'mystery-model', tokens: 71800, cost: 0.07, isPriced: false },
+    { model: 'claude-opus-5-5', tokens: 700000, cost: 0.55, isPriced: true, requests: 38, output: 5000, cacheRead: 650000 },
+    { model: 'mystery-model', tokens: 71800, cost: 0.07, isPriced: false, requests: 4, output: 600, cacheRead: 70000 },
   ],
   ranges: [7, 30, 90].map(n => ({
     days: n,
@@ -21,8 +21,8 @@ const S = {
     requests: n * 10,
     activeDays: Math.min(n, 12),
     models: [
-      { model: 'claude-opus-5-5', tokens: 7000000, cost: 5.5, isPriced: true },
-      { model: 'mystery-model', tokens: 718000, cost: 0.7, isPriced: false },
+      { model: 'claude-opus-5-5', tokens: 7000000, cost: 5.5, isPriced: true, requests: 300, output: 50000, cacheRead: 6500000 },
+      { model: 'mystery-model', tokens: 718000, cost: 0.7, isPriced: false, requests: 30, output: 6000, cacheRead: 700000 },
     ],
     projects: [
       { name: 'claude-daily-tokens', tokens: 5e6, cost: 4, todayCost: 0.5, requests: 80, sessions: 3 },
@@ -60,12 +60,19 @@ const C = {
   at: 0, model: 'claude-opus-5-5', durationMs: 8160, outputTokens: 1849, tokensPerSecond: 226.6,
   newTokens: 2665, cachedTokens: 294846, stepHit: 99.1, turnMs: 8160, turns: 118,
 }
+const SET = (o: Record<string, unknown> = {}) => ({
+  shape: 'settings-4',
+  value: {
+    openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
+    heatGrain: 'hour', stripItems: ['tps', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], settingsOpen: true, ...o,
+  },
+})
 const VALUES: Record<string, unknown> = {
-  stats: { shape: 'stats-4', value: S },
+  stats: { shape: 'stats-5', value: S },
   live: { shape: 'live-1', value: L },
   call: { shape: 'call-1', value: C },
   collapsed: false,
-  settings: { shape: 'settings-3', value: { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0 } },
+  settings: SET(),
 }
 const seed = (on: any) =>
   on('state.get', (_: unknown, e: any) => ({ value: { value: VALUES[e.key ?? e.ref?.key], version: 1 } }))
@@ -141,7 +148,7 @@ for (const [stored, want] of [[undefined, 0], [{ openOnStart: true }, 1]] as con
 
 test('the band draws nothing when the setting hides it', async ($, on) => {
   const prev = VALUES.settings
-  VALUES.settings = { shape: 'settings-3', value: { openOnStart: false, showBand: false, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0 } }
+  VALUES.settings = SET({ showBand: false })
   seed(on)
   const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 100 }, surface: 'desktop' } as any)
   expect(await ui.find({ type: 'Text', text: /本会话/ })).toBeFalsy()
@@ -151,7 +158,7 @@ test('the band draws nothing when the setting hides it', async ($, on) => {
 
 test('the strip shows the cost for the period the setting picks', async ($, on) => {
   const prev = VALUES.settings
-  VALUES.settings = { shape: 'settings-3', value: { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 30, plan: 0 } }
+  VALUES.settings = SET({ stripPeriod: 30 })
   seed(on)
   const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 100 }, surface: 'desktop' } as any)
   expect((await ui.find({ type: 'Text', text: /^近 1 月 $/ }))?.text).toBe('近 1 月 ')
@@ -162,7 +169,7 @@ test('the strip shows the cost for the period the setting picks', async ($, on) 
 
 test('the pane values the subscription against the chosen plan', async ($, on) => {
   const prev = VALUES.settings
-  VALUES.settings = { shape: 'settings-3', value: { openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 100 } }
+  VALUES.settings = SET({ plan: 100 })
   seed(on)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect((await ui.find({ type: 'Text', text: /^订阅价值$/ }))?.text).toBe('订阅价值')
@@ -184,4 +191,49 @@ test('a narrow collapsed strip drops minor items but keeps the cost', async ($, 
   expect((await wide.find({ type: 'Text', text: /^Cache $/ }))?.text).toBe('Cache ')
   await wide.unmount()
   VALUES.collapsed = false
+})
+
+test('the pane analyses today: by hour and by model', async ($, on) => {
+  seed(on)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: '每小时 · 今天' }))?.text).toBe('每小时 · 今天')
+    expect((await ui.find({ type: 'Text', text: '今日模型 · 2 个' }))?.text).toBe('今日模型 · 2 个')
+    expect((await ui.find({ type: 'Text', text: /每次请求/ }))?.text).toContain('每次请求')
+    await ui.unmount()
+  }
+})
+
+test('the heat map can draw one cell a day, and sections can be hidden', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET({ heatGrain: 'day', hidden: ['value'] })
+  seed(on)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: '用量热力图 · 近 3 月' }))?.text).toBe('用量热力图 · 近 3 月')
+    expect(await ui.find({ type: 'Text', text: /^订阅价值$/ })).toBeFalsy()
+    await ui.unmount()
+  }
+  VALUES.settings = prev
+})
+
+test('the widget seat draws a glance', async ($, on) => {
+  seed(on)
+  const ui = await $.ui.mount({ ...PANE, requestId: 'daily-tokens-mini', props: { ...PANE.props, placement: 'widget' }, surface: 'desktop' } as any)
+  expect((await ui.find({ type: 'Text', text: /^今日 $/ }))?.text).toBe('今日 ')
+  expect(await ui.find({ type: 'Text', text: '设置' })).toBeFalsy()
+  await ui.unmount()
+})
+
+test('the strip leaves out the items the setting turns off', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET({ stripItems: ['five_hour', 'seven_day'] })
+  VALUES.collapsed = true
+  seed(on)
+  const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 160 }, surface: 'desktop' } as any)
+  expect(await ui.find({ type: 'Text', text: /^Cache $/ })).toBeFalsy()
+  expect((await ui.find({ type: 'Text', text: /^5h $/ }))?.text).toBe('5h ')
+  await ui.unmount()
+  VALUES.collapsed = false
+  VALUES.settings = prev
 })
