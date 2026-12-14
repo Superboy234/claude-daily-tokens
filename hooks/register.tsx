@@ -33,7 +33,17 @@ const DEFAULT_SETTINGS: Settings = {
   heatGrain: 'hour', stripItems: STRIP_ITEMS.map(([k]) => k), hidden: [], settingsOpen: true,
 }
 // Monthly list prices of the Claude plans, as the pane offers them.
-const PLANS: [number, string][] = [[0, '未设置'], [20, 'Pro $20'], [100, 'Max 5x $100'], [200, 'Max 20x $200']]
+// Max was Max 5x; Ultra was Max 20x (renamed 2026-10-30) and has no 5-hour
+// window, only the weekly one.
+const PLANS: [number, string][] = [[0, '未设置'], [20, 'Pro $20'], [100, 'Max $100'], [200, 'Ultra $200']]
+const ULTRA = 200
+
+// The limit rows the chosen plan has: Ultra has no 5-hour window, so a 5h row
+// (an old reading carried over by mergeLimits) is left out.
+function forPlan(lv: Live | null, plan: number): Live | null {
+  if (!lv || plan !== ULTRA) return lv
+  return { ...lv, limits: lv.limits.filter(l => l.kind !== 'five_hour') }
+}
 const STRIP_PERIODS = [1, 7, 30, 90]
 const STRIP_LABEL: Record<number, string> = { 1: '今日', 7: '近 1 周', 30: '近 1 月', 90: '近 3 月' }
 const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-4' })
@@ -498,16 +508,43 @@ async function refresh($: EngineInterface): Promise<void> {
 
 // ---------------------------------------------------------------- formatting
 
-const COLORS = { input: '#3B82F6', cacheWrite: '#F59E0B', cacheRead: '#10B981', output: '#A855F7' }
+const COLORS = { input: '#5B9BF8', cacheWrite: '#EAB354', cacheRead: '#34C98E', output: '#B08DF8' }
 const LABELS = { input: '输入', cacheWrite: '缓存写入', cacheRead: '缓存读取', output: '输出' }
 const KINDS = ['input', 'cacheWrite', 'cacheRead', 'output'] as const
-const ACCENT = '#D97757'
+const ACCENT = '#E07A54'
 const CARD_H = 196
 const COL_PX = 13 // desktop px per reported column, measured
 const CARD_MIN_W = 480 // below this the card is laid out at 480 and scaled down
 const CARD_BASE_W = 640 // above this the card also grows: laid out narrower, drawn larger
 const CARD_MAX_ZOOM = 1.5
-const MUTED = '#8b8b8b'
+const MUTED = '#7E7B74'
+
+// Unified dark design-system tokens (Warm Obsidian + Terracotta)
+const UI = {
+  bg: '#161614',
+  bgTop: '#1C1B18',
+  bgTile: '#1F1E1B',
+  bgChip: '#262420',
+  border: '#32302C',
+  borderSubtle: '#282623',
+  borderStrong: '#43403A',
+  track: '#292724',
+  tipBg: '#121110',
+  tipBorder: '#43403A',
+  good: '#34C98E',
+  goodBorder: '#2C5E49',
+  warn: '#EAB354',
+  warnBorder: '#695124',
+  danger: '#F06464',
+  dangerBorder: '#742F2F',
+  info: '#5B9BF8',
+  infoLight: '#A8C8FA',
+  cache: '#38C7B4',
+  violet: '#B08DF8',
+  violetBorder: '#644FA6',
+  model: '#7595F8',
+}
+const MONO = "ui-monospace,'SF Mono',Consolas,monospace"
 
 function fmtTokens(n: number): string {
   if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`
@@ -541,7 +578,8 @@ function fmtLeft(ms: number, short = false): string {
   return d > 0 ? `${d} 天 ${h} 小时` : h > 0 ? `${h} 小时 ${mm} 分` : `${mm} 分钟`
 }
 
-const levelColor = (pct: number) => (pct >= 90 ? '#EF4444' : pct >= 70 ? '#F59E0B' : '#10B981')
+const levelColor = (pct: number) => (pct >= 90 ? UI.danger : pct >= 70 ? UI.warn : UI.good)
+const levelBorder = (pct: number) => (pct >= 90 ? UI.dangerBorder : pct >= 70 ? UI.warnBorder : UI.goodBorder)
 
 function hitOf(t: TokenCounts): number | null {
   const all = t.input + t.cacheWrite + t.cacheRead
@@ -592,18 +630,24 @@ function miniBar(pct: number, cells = 10): string {
 
 // A ring gauge: used share, the projected share at reset as a faint arc.
 function ringSvg(pct: number, projected: number | null, label: string): string {
-  const R = 46, C = 2 * Math.PI * R
+  const R = 45, C = 2 * Math.PI * R
   const col = levelColor(pct)
   const used = Math.min(100, Math.max(0, pct)) / 100
   const proj = projected === null ? 0 : Math.min(100, Math.max(pct, projected)) / 100
-  let s = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" font-family="system-ui,sans-serif">`
-  s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${MUTED}" stroke-opacity="0.18" stroke-width="11"/>`
+  let s = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" font-family="${FONT}">`
+  // subtle recessed plate + track
+  s += `<circle cx="60" cy="60" r="52" fill="${UI.bgTile}" stroke="${UI.borderSubtle}" stroke-width="1"/>`
+  s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${UI.track}" stroke-width="9.5"/>`
   if (proj > used) {
-    s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${levelColor(projected ?? 0)}" stroke-opacity="0.28" stroke-width="11" stroke-dasharray="${(proj * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"></circle>`
+    s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${levelColor(projected ?? 0)}" stroke-opacity="0.26" stroke-width="9.5" stroke-linecap="round" stroke-dasharray="${(proj * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"/>`
   }
-  s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${col}" stroke-width="11" stroke-linecap="round" stroke-dasharray="${Math.max(0.01, used * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"></circle>`
-  s += `<text x="60" y="64" text-anchor="middle" font-size="24" font-weight="700" fill="${col}">${Math.round(pct)}%</text>`
-  s += `<text x="60" y="82" text-anchor="middle" font-size="10" fill="${MUTED}">已用</text>`
+  if (used > 0) {
+    // soft ambient halo behind the active arc
+    s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${col}" stroke-opacity="0.16" stroke-width="14" stroke-linecap="round" stroke-dasharray="${Math.max(0.5, used * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"/>`
+    s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${col}" stroke-width="9.5" stroke-linecap="round" stroke-dasharray="${Math.max(0.5, used * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"/>`
+  }
+  s += `<text x="60" y="63" text-anchor="middle" font-size="25" font-weight="700" fill="${col}" style="font-variant-numeric:tabular-nums">${Math.round(pct)}<tspan font-size="13" font-weight="600" dx="1">%</tspan></text>`
+  s += `<text x="60" y="80" text-anchor="middle" font-size="10.5" font-weight="500" letter-spacing="0.8" fill="${T_DIM}">已用</text>`
   return s + '</svg>'
 }
 
@@ -615,9 +659,8 @@ type CardData = { s: Stats | null; lv: Live | null; c: Call | null; now: number;
 function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
   const W = Math.max(CARD_MIN_W, Math.round(width)), H = CARD_H
   const compact = W < 640
-  const F = "system-ui,-apple-system,'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif"
-  const fg = '#ECECEC', dim = '#9A9A9A', faint = '#6E6E6E', line = '#343434', tileBg = '#262626', cardBg = '#1C1C1C'
-  const blue = '#4F8EF7', light = '#A9C8FF', green = '#34D399'
+  const fg = T_FG, dim = T_DIM, line = UI.border, tileBg = UI.bgTile
+  const blue = UI.info, light = UI.infoLight, green = UI.good
   const last = s?.lastCall ?? null
   const model = c?.model ?? last?.model ?? ''
   const newT = c?.newTokens ?? last?.newTokens ?? null
@@ -628,88 +671,99 @@ function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
   const win = lv?.contextWindow ?? 0
   const left = ctxT !== null ? Math.max(0, win - ctxT) : null
   const t = (x: number, y: number, txt: string, o: string = '') => `<text x="${x}" y="${y}" ${o}>${esc(txt)}</text>`
+  const bx = 16, bw = W - 32, by = 123
 
-  let g = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${Math.round(W * zoom)}" height="${Math.round(H * zoom)}" font-family="${F}" font-size="12" fill="${fg}">`
-  g += `<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="${cardBg}" stroke="${line}"/>`
+  let g = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${Math.round(W * zoom)}" height="${Math.round(H * zoom)}" font-family="${FONT}" font-size="12" fill="${fg}">`
+  g += `<defs>`
+  g += `<linearGradient id="cbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${UI.bgTop}"/><stop offset="100%" stop-color="${UI.bg}"/></linearGradient>`
+  g += `<clipPath id="ctxClip"><rect x="${bx}" y="${by}" width="${bw}" height="8" rx="4"/></clipPath>`
+  g += `</defs>`
+  g += `<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="url(#cbg)" stroke="${line}"/>`
+  g += `<line x1="14" y1="1.5" x2="${W - 14}" y2="1.5" stroke="#FFFFFF" stroke-opacity="0.06"/>`
 
   // header
-  g += t(16, 23, '本轮最新调用', `font-size="14" font-weight="700"`)
+  g += `<rect x="16" y="12" width="3" height="13" rx="1.5" fill="${ACCENT}"/>`
+  g += t(25, 23, '本轮最新调用', `font-size="13.5" font-weight="700" letter-spacing="0.2"`)
   let cx = W - 16
-  const chip = (label: string, fill: string, color: string) => {
-    const w = [...label].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? 11.5 : 6.8), 0) + 18
-    if (cx - w < 112) return '' // no room beside the title
+  const chip = (label: string, fill: string, stroke: string, color: string) => {
+    const w = [...label].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? 11.2 : 6.6), 0) + 18
+    if (cx - w < 120) return '' // no room beside the title
     cx -= w
-    const out = `<rect x="${cx}" y="8" width="${w}" height="20" rx="6" fill="${fill}"/>` + t(cx + w / 2, 22, label, `text-anchor="middle" font-size="11.5" fill="${color}" font-weight="600"`)
+    const out = `<rect x="${cx}" y="8" width="${w}" height="20" rx="10" fill="${fill}" stroke="${stroke}" stroke-width="0.9"/>` + t(cx + w / 2, 21.5, label, `text-anchor="middle" font-size="11" fill="${color}" font-weight="600" style="font-variant-numeric:tabular-nums"`)
     cx -= 6
     return out
   }
-  if (s) g += chip(`第 ${s.sessionCalls} 次`, '#2E2E2E', dim)
-  if (c && now - c.at < 15000) g += chip('新步执行中…', '#1E3A5F', light)
+  if (s) g += chip(`第 ${s.sessionCalls} 次`, UI.bgChip, UI.borderStrong, dim)
+  if (c && now - c.at < 15000) g += chip('新步执行中…', '#182B47', '#2F558F', light)
   for (const l of lv?.limits ?? []) {
     const o = outlook(l, now)
-    if (o.fullAt !== null) g += chip(`⚠ ${l.kind === 'five_hour' ? '5h' : '7d'} 约 ${fmtClock(o.fullAt)} 用满`, '#4A1D1D', '#FCA5A5')
+    if (o.fullAt !== null) g += chip(`⚠ ${l.kind === 'five_hour' ? '5h' : '7d'} 约 ${fmtClock(o.fullAt)} 用满`, '#3B1919', UI.dangerBorder, '#FCA5A5')
   }
 
   // tiles
-  const tiles: [string, string, string, string, string][] = [
-    ['生成速度', c?.tokensPerSecond != null ? c.tokensPerSecond.toFixed(1) : '—', 't/s', fg,
+  const tiles: [string, string, string, string, string, string][] = [
+    ['生成速度', c?.tokensPerSecond != null ? c.tokensPerSecond.toFixed(1) : '—', 't/s', fg, ACCENT,
       c ? `端到端 ${(c.durationMs / 1000).toFixed(1)}s · 输出 ${fmtTokens(c.outputTokens)}` : last ? `上次输出 ${fmtTokens(last.outputTokens)} · 待计时` : '等待下一次调用'],
-    ['上下文窗口', ctxPct !== null ? `${Math.round(ctxPct)}%` : '—', '', blue,
+    ['上下文窗口', ctxPct !== null ? `${Math.round(ctxPct)}%` : '—', '', blue, blue,
       left !== null ? `余 ${fmtTokens(left)} / ${fmtTokens(win)}` : win ? `窗口 ${fmtTokens(win)}` : ''],
-    ['累计缓存命中', s?.sessionHit != null ? `${s.sessionHit.toFixed(1)}%` : '—', '', green,
+    ['累计缓存命中', s?.sessionHit != null ? `${s.sessionHit.toFixed(1)}%` : '—', '', green, green,
       stepHit !== null ? `本步 ${stepHit.toFixed(1)}%` : ''],
   ]
   const tw = (W - 32 - 16) / 3
-  tiles.forEach(([label, value, unit, color, sub], i) => {
+  tiles.forEach(([label, value, unit, color, dot, sub], i) => {
     const x = 16 + i * (tw + 8)
-    g += `<rect x="${x}" y="34" width="${tw}" height="62" rx="9" fill="${tileBg}" stroke="${line}"/>`
-    g += t(x + 12, 50, label, `font-size="11" fill="${dim}"`)
-    g += `<text x="${x + 12}" y="75" font-size="${compact ? 20 : 22}" font-weight="700" fill="${color}">${esc(value)}${unit ? `<tspan font-size="13" font-weight="500" fill="${dim}" dx="4">${unit}</tspan>` : ''}</text>`
-    g += t(x + 12, 90, sub, `font-size="${compact ? 10.5 : 11.5}" fill="${dim}"`)
+    g += `<rect x="${x}" y="35" width="${tw}" height="61" rx="9" fill="${tileBg}" stroke="${UI.borderSubtle}"/>`
+    g += `<circle cx="${x + 14}" cy="46.5" r="2.8" fill="${dot}"/>`
+    g += t(x + 21, 50, label, `font-size="11" font-weight="500" fill="${dim}"`)
+    g += `<text x="${x + 12}" y="74" font-size="${compact ? 19.5 : 21.5}" font-weight="700" fill="${color}" style="font-variant-numeric:tabular-nums">${esc(value)}${unit ? `<tspan font-size="12" font-weight="500" fill="${dim}" dx="4">${unit}</tspan>` : ''}</text>`
+    g += t(x + 12, 89, sub, `font-size="${compact ? 10.5 : 11}" fill="${MUTED}" style="font-variant-numeric:tabular-nums"`)
   })
 
   // context bar
-  g += t(16, 117, '当前上下文', `font-size="13" font-weight="700"`)
-  g += `<text x="${W - 16}" y="117" text-anchor="end" font-size="13"><tspan font-weight="700">${ctxT !== null ? ctxT.toLocaleString() : '—'}</tspan><tspan fill="${dim}"> / ${win ? fmtTokens(win) : '—'}</tspan></text>`
-  const bx = 16, bw = W - 32, by = 124
-  g += `<rect x="${bx}" y="${by}" width="${bw}" height="7" rx="3.5" fill="#333"/>`
+  g += t(16, 116, '当前上下文', `font-size="12.5" font-weight="700"`)
+  g += `<text x="${W - 16}" y="116" text-anchor="end" font-size="12.5" style="font-variant-numeric:tabular-nums"><tspan font-weight="700" fill="${fg}">${ctxT !== null ? ctxT.toLocaleString() : '—'}</tspan><tspan fill="${dim}"> / ${win ? fmtTokens(win) : '—'}</tspan></text>`
+  g += `<rect x="${bx}" y="${by}" width="${bw}" height="8" rx="4" fill="${UI.track}" stroke="${UI.borderSubtle}" stroke-width="0.6"/>`
   if (ctxT !== null && win > 0) {
     const total = Math.min(1, ctxT / win)
     const cachedShare = cacheT !== null && newT !== null && cacheT + newT > 0 ? cacheT / (cacheT + newT) : 1
     const wCached = bw * total * cachedShare
     const wNew = bw * total - wCached
-    g += `<rect x="${bx}" y="${by}" width="${Math.max(wCached, 0).toFixed(1)}" height="7" rx="3.5" fill="${blue}"/>`
-    if (wNew > 0.5) g += `<rect x="${(bx + wCached).toFixed(1)}" y="${by}" width="${wNew.toFixed(1)}" height="7" fill="${light}"/>`
+    g += `<g clip-path="url(#ctxClip)">`
+    g += `<rect x="${bx}" y="${by}" width="${Math.max(wCached, 0).toFixed(1)}" height="8" fill="${blue}"/>`
+    if (wNew > 0.5) g += `<rect x="${(bx + wCached).toFixed(1)}" y="${by}" width="${wNew.toFixed(1)}" height="8" fill="${light}"/>`
+    g += `</g>`
   }
-  g += `<circle cx="21" cy="141" r="4" fill="${light}"/>` + t(30, 145, `新增 ${newT !== null ? newT.toLocaleString() : '—'}`, `font-size="11.5" fill="${dim}"`)
-  g += `<circle cx="141" cy="141" r="4" fill="${blue}"/>` + t(150, 145, `缓存 ${cacheT !== null ? cacheT.toLocaleString() : '—'}${stepHit !== null ? ` (${stepHit.toFixed(1)}%)` : ''}`, `font-size="11.5" fill="${dim}"`)
-  g += `<circle cx="${W - 82}" cy="141" r="3.5" fill="none" stroke="${dim}"/>` + t(W - 16, 145, `余 ${left !== null ? fmtTokens(left) : '—'}`, `text-anchor="end" font-size="11.5" fill="${dim}"`)
+  const leftLabel = `余 ${left !== null ? fmtTokens(left) : '—'}`
+  const leftDotX = W - 16 - textW(leftLabel, 11) - 10
+  g += `<rect x="17" y="137.5" width="7" height="7" rx="2" fill="${light}"/>` + t(28, 144.5, `新增 ${newT !== null ? newT.toLocaleString() : '—'}`, `font-size="11" fill="${dim}" style="font-variant-numeric:tabular-nums"`)
+  g += `<rect x="142" y="137.5" width="7" height="7" rx="2" fill="${blue}"/>` + t(153, 144.5, `缓存 ${cacheT !== null ? cacheT.toLocaleString() : '—'}${stepHit !== null ? ` (${stepHit.toFixed(1)}%)` : ''}`, `font-size="11" fill="${dim}" style="font-variant-numeric:tabular-nums"`)
+  g += `<rect x="${f1(leftDotX)}" y="137.5" width="7" height="7" rx="2" fill="none" stroke="${MUTED}" stroke-width="1.1"/>` + t(W - 16, 144.5, leftLabel, `text-anchor="end" font-size="11" fill="${dim}" style="font-variant-numeric:tabular-nums"`)
 
-  // stats line
-  g += `<line x1="16" y1="156" x2="${W - 16}" y2="156" stroke="${line}"/>`
+  // divider
+  g += `<line x1="16" y1="156" x2="${W - 16}" y2="156" stroke="${UI.borderSubtle}"/>`
 
   // model + limits row
   const ry = 166
-  g += `<rect x="16" y="${ry - 2}" width="40" height="22" rx="6" fill="#E8E8E8"/>` + t(36, ry + 13, '当前', `text-anchor="middle" font-size="11.5" font-weight="700" fill="#111"`)
+  g += `<rect x="16" y="${ry - 2}" width="40" height="22" rx="6" fill="#2D201A" stroke="#5A3929" stroke-width="0.9"/>` + t(36, ry + 13, '当前', `text-anchor="middle" font-size="11" font-weight="700" fill="${ACCENT}"`)
   const shortModel = model.replace(/^claude-/, '')
-  g += t(64, ry + 14, shortModel || '—', `font-size="13" font-weight="700"`)
+  g += t(64, ry + 13.5, shortModel || '—', `font-size="12.5" font-weight="600" font-family="${MONO}" fill="${fg}"`)
   const limits = (lv?.limits ?? []).filter(l => l.kind === 'five_hour' || l.kind === 'seven_day')
   // Limits share the space right of the model name equally.
-  const lStart = compact ? 148 : Math.max(200, Math.min(320, W * 0.28))
+  const lStart = compact ? 152 : Math.max(204, Math.min(320, W * 0.28))
   const slot = limits.length > 0 ? (W - 16 - lStart) / limits.length : 0
   let lx = lStart
   for (const l of limits) {
     const o = outlook(l, now)
     const col = levelColor(l.percentUsed)
-    g += `<rect x="${lx}" y="${ry - 2}" width="28" height="22" rx="6" fill="#2E2E2E"/>` + t(lx + 14, ry + 13, l.kind === 'five_hour' ? '5h' : '7d', `text-anchor="middle" font-size="11.5" font-weight="700"`)
-    const barX = lx + 36, barW = Math.max(28, Math.min(260, slot - 36 - 108))
-    g += `<rect x="${barX}" y="${ry + 7}" width="${barW}" height="3" rx="1.5" fill="#3A3A3A"/>`
-    g += `<rect x="${barX}" y="${ry + 7}" width="${(barW * Math.min(100, l.percentUsed) / 100).toFixed(1)}" height="3" rx="1.5" fill="${col}"/>`
-    g += t(barX + barW + 10, ry + 14, `${Math.round(l.percentUsed)}%`, `font-size="14" font-weight="700" fill="${col}"`)
-    g += t(barX + barW + (compact ? 46 : 52), ry + 14, fmtReset(o.left, l.kind), `font-size="12.5" font-style="italic" fill="${dim}"`)
+    g += `<rect x="${lx}" y="${ry - 2}" width="28" height="22" rx="6" fill="${UI.bgChip}" stroke="${UI.border}" stroke-width="0.9"/>` + t(lx + 14, ry + 13, l.kind === 'five_hour' ? '5h' : '7d', `text-anchor="middle" font-size="11" font-weight="700" fill="${dim}"`)
+    const barX = lx + 35, barW = Math.max(28, Math.min(260, slot - 35 - 108))
+    g += `<rect x="${barX}" y="${ry + 6.5}" width="${barW}" height="5" rx="2.5" fill="${UI.track}"/>`
+    if (l.percentUsed > 0) g += `<rect x="${barX}" y="${ry + 6.5}" width="${Math.max(4, (barW * Math.min(100, l.percentUsed)) / 100).toFixed(1)}" height="5" rx="2.5" fill="${col}"/>`
+    g += t(barX + barW + 9, ry + 13.5, `${Math.round(l.percentUsed)}%`, `font-size="13.5" font-weight="700" fill="${col}" style="font-variant-numeric:tabular-nums"`)
+    g += t(barX + barW + (compact ? 45 : 50), ry + 13.5, fmtReset(o.left, l.kind), `font-size="11.5" font-style="italic" fill="${o.fullAt !== null ? UI.danger : MUTED}" style="font-variant-numeric:tabular-nums"`)
     lx += slot
   }
-  if (limits.length === 0) g += t(lx, ry + 14, '额度：等待下一次回复（仅订阅账户）', `font-size="11.5" fill="${dim}"`)
+  if (limits.length === 0) g += t(lx, ry + 13.5, '额度：等待下一次回复（仅订阅账户）', `font-size="11.5" fill="${MUTED}"`)
   return g + '</svg>'
 }
 
@@ -723,8 +777,8 @@ const esc = (x: string) => x.replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 // `#hN` has a tooltip group `#tN` in a top layer, shown by
 // `svg:has(#hN:hover) #tN`, so a tooltip is never painted under later shapes.
 
-const FONT = "system-ui,-apple-system,'Segoe UI','Microsoft YaHei','PingFang SC',sans-serif"
-const T_FG = '#ECECEC', T_DIM = '#9A9A9A', T_LINE = '#343434'
+const FONT = "system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif"
+const T_FG = '#F3F2EE', T_DIM = '#9D9A93', T_LINE = '#2E2D2A'
 
 type TipRow = { label: string; value: string; color?: string }
 // `side`: beside the target (left of it in the right half) instead of above/below.
@@ -735,14 +789,16 @@ const textW = (str: string, px: number) => [...str].reduce((n, ch) => n + (ch.ch
 // Tooltip markup is styled by class so each one stays small: the heat map has
 // up to 168 of them and an Svg source may be at most 131072 characters.
 // Tooltip type sizes and spacing; tipHeight() is what a chart must leave room for.
-const TIP = { title: 15, label: 13.5, value: 14, note: 12.5, row: 22, pad: 14 }
-const tipHeight = (rows: number, note: boolean) => 36 + rows * TIP.row + (note ? 20 : 0)
+const TIP = { title: 14, label: 12.5, value: 13, note: 11.5, row: 21, pad: 13 }
+const tipHeight = (rows: number, note: boolean) => 40 + rows * TIP.row + (note ? 20 : 0)
 
 const TIP_CSS =
   `.hv{cursor:default}.tp{opacity:0;pointer-events:none;transition:opacity .12s ease}` +
-  `.tb{fill:#151515;fill-opacity:.97;stroke:#3F3F3F;filter:url(#sh)}` +
+  `.tb{fill:${UI.tipBg};fill-opacity:.97;stroke:${UI.tipBorder};stroke-width:1;filter:url(#sh)}` +
+  `.td{stroke:${UI.borderSubtle};stroke-width:1}` +
   `.tt{font-size:${TIP.title}px;font-weight:700;fill:${T_FG}}.tl{font-size:${TIP.label}px;fill:${T_DIM}}` +
-  `.tv{font-size:${TIP.value}px;font-weight:600;fill:${T_FG};text-anchor:end;font-variant-numeric:tabular-nums}.tn{font-size:${TIP.note}px;fill:${T_DIM}}`
+  `.tv{font-size:${TIP.value}px;font-weight:600;fill:${T_FG};text-anchor:end;font-variant-numeric:tabular-nums}.tn{font-size:${TIP.note}px;fill:${MUTED}}` +
+  `.ax{font-size:10.5px;fill:${T_DIM};font-variant-numeric:tabular-nums}`
 
 const f1 = (n: number) => String(Math.round(n * 10) / 10)
 
@@ -753,7 +809,7 @@ function tipLayer(tips: Tip[], W: number, H: number): { css: string; layer: stri
     css += `svg:has(#h${i}:hover) #t${i}{opacity:1}`
     const dots = tip.rows.some(r => r.color)
     const P = TIP.pad
-    const lx = dots ? P + 16 : P
+    const lx = dots ? P + 15 : P
     const rowW = Math.max(0, ...tip.rows.map(r => textW(r.label, TIP.label) + 22 + textW(r.value, TIP.value))) + lx - P
     const w = Math.ceil(Math.max(textW(tip.title, TIP.title), rowW, tip.note ? textW(tip.note, TIP.note) : 0) + P * 2)
     const h = tipHeight(tip.rows.length, !!tip.note)
@@ -768,12 +824,13 @@ function tipLayer(tips: Tip[], W: number, H: number): { css: string; layer: stri
     }
     x = Math.max(4, Math.min(W - w - 4, x))
     y = Math.max(4, Math.min(H - h - 4, y))
-    const rowY = (j: number) => 46 + j * TIP.row
+    const rowY = (j: number) => 49 + j * TIP.row
     let g = `<g id="t${i}" class="tp" transform="translate(${f1(x)} ${f1(y)})"><rect class="tb" width="${w}" height="${h}" rx="10"/>`
-    g += `<text class="tt" x="${P}" y="24">${esc(tip.title)}</text>`
+    g += `<text class="tt" x="${P}" y="23">${esc(tip.title)}</text>`
+    g += `<line class="td" x1="${P}" x2="${w - P}" y1="31" y2="31"/>`
     g += `<text class="tl">${tip.rows.map((r, j) => `<tspan x="${lx}" y="${rowY(j)}">${esc(r.label)}</tspan>`).join('')}</text>`
     g += `<text class="tv">${tip.rows.map((r, j) => `<tspan x="${w - P}" y="${rowY(j)}">${esc(r.value)}</tspan>`).join('')}</text>`
-    if (dots) tip.rows.forEach((r, j) => { if (r.color) g += `<rect x="${P}" y="${rowY(j) - 10}" width="10" height="10" rx="2.5" fill="${r.color}"/>` })
+    if (dots) tip.rows.forEach((r, j) => { if (r.color) g += `<rect x="${P}" y="${rowY(j) - 9.5}" width="9" height="9" rx="2.5" fill="${r.color}"/>` })
     if (tip.note) g += `<text class="tn" x="${P}" y="${h - 11}">${esc(tip.note)}</text>`
     layer += g + '</g>'
   })
@@ -805,24 +862,24 @@ function fitChart(width: number, make: (W: number) => string): string {
   return svg
 }
 
-function chartSvg(W: number, H: number, body: string, tips: Tip[], extraCss = ''): string {
+function chartSvg(W: number, H: number, body: string, tips: Tip[], extraCss = '', extraDefs = ''): string {
   const { css, layer } = tipLayer(tips, W, H)
   lastChartH = H
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${Math.round(W * chartZoom)}" height="${Math.round(H * chartZoom)}" font-family="${FONT}" font-size="12" fill="${T_FG}">` +
-    `<defs><filter id="sh" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000" flood-opacity="0.5"/></filter></defs>` +
+    `<defs><filter id="sh" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000" flood-opacity="0.6"/></filter>${extraDefs}</defs>` +
     `<style>${css}${extraCss}</style>` +
     body + layer + '</svg>'
   )
 }
 
-const HEAT = ['#262626', '#4A2C20', '#7A3B23', '#B4532F', '#E07A52', '#FFB089']
+const HEAT = ['#22211E', '#4A2C20', '#773E24', '#AA532E', '#DD764D', '#F8B088']
 
 // Tokens by hour for the last 7 days: rows are days (today last), columns hours.
 function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = 'tokens'): string {
   const val = (c: { tokens: number; cost: number }) => (metric === 'cost' ? c.cost : c.tokens)
   const fmtV = (v: number) => (metric === 'cost' ? fmtUsd(v) : fmtTokens(v))
-  const labelW = 70, totalW = 64, top = 18
+  const labelW = 72, totalW = 64, top = 19
   const gap = 3
   const cellW = (W - labelW - totalW - gap * 23) / 24
   const cellH = Math.max(16, Math.min(30, cellW * 0.85))
@@ -834,7 +891,7 @@ function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = '
   let body = ''
   const tips: Tip[] = []
   for (let h = 0; h < 24; h += 3) {
-    body += `<text x="${(labelW + h * (cellW + gap) + cellW / 2).toFixed(1)}" y="11" text-anchor="middle" fill="${T_DIM}">${h}</text>`
+    body += `<text class="ax" x="${f1(labelW + h * (cellW + gap) + cellW / 2)}" y="11" text-anchor="middle">${String(h).padStart(2, '0')}</text>`
   }
   s.heat.forEach((row, d) => {
     const y = top + d * (cellH + gap)
@@ -842,8 +899,8 @@ function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = '
     const isToday = d === rows - 1
     const dayTokens = row.reduce((n, c) => n + c.tokens, 0)
     const dayCost = row.reduce((n, c) => n + c.cost, 0)
-    body += `<text x="0" y="${(y + cellH / 2 + 4).toFixed(1)}" fill="${isToday ? ACCENT : T_DIM}"${isToday ? ' font-weight="700"' : ''}>${esc(dayLabel(date))}</text>`
-    body += `<text x="${W}" y="${(y + cellH / 2 + 4).toFixed(1)}" text-anchor="end" fill="${dayCost > 0 ? T_FG : T_DIM}" style="font-variant-numeric:tabular-nums">${dayCost > 0 ? fmtUsd(dayCost) : '—'}</text>`
+    body += `<text x="0" y="${f1(y + cellH / 2 + 4)}" font-size="11.5" fill="${isToday ? ACCENT : T_DIM}"${isToday ? ' font-weight="700"' : ''}>${esc(dayLabel(date))}</text>`
+    body += `<text x="${W}" y="${f1(y + cellH / 2 + 4)}" text-anchor="end" font-size="11.5" fill="${dayCost > 0 ? (isToday ? T_FG : '#CBC7BE') : MUTED}"${isToday && dayCost > 0 ? ' font-weight="600"' : ''} style="font-variant-numeric:tabular-nums">${dayCost > 0 ? fmtUsd(dayCost) : '—'}</text>`
     row.forEach((c, h) => {
       const x = labelW + h * (cellW + gap)
       const isFuture = isToday && h > nowHour
@@ -851,7 +908,7 @@ function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = '
       const fill = HEAT[Math.min(5, level)]!
       const attrs = `x="${f1(x)}" y="${f1(y)}" width="${f1(cellW)}" height="${f1(cellH)}" rx="3.5"`
       if (isFuture) {
-        body += `<rect ${attrs} fill="none" stroke="#2C2C2C" stroke-dasharray="2 2"/>`
+        body += `<rect class="cf" ${attrs}/>`
         return
       }
       const isNow = isToday && h === nowHour
@@ -871,42 +928,49 @@ function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = '
           ],
         })
       } else {
-        body += `<rect ${attrs} fill="${fill}"${isNow ? ` stroke="${T_DIM}" stroke-width="1.2"` : ''}/>`
+        body += `<rect class="ce" ${attrs}${isNow ? ` stroke="${T_DIM}" stroke-width="1.2"` : ''}/>`
       }
     })
   })
   // legend + peak
-  const ly = top + gridH + 24
-  body += `<text x="${labelW}" y="${ly}" fill="${T_DIM}">少</text>`
-  HEAT.forEach((col, i) => (body += `<rect x="${labelW + 16 + i * 15}" y="${ly - 9}" width="11" height="11" rx="2.5" fill="${col}"/>`))
-  body += `<text x="${labelW + 16 + HEAT.length * 15 + 3}" y="${ly}" fill="${T_DIM}">多</text>`
+  const ly = top + gridH + 25
+  body += `<text class="ax" x="${labelW}" y="${ly}">少</text>`
+  HEAT.forEach((col, i) => (body += `<rect x="${labelW + 16 + i * 15}" y="${ly - 9}" width="11" height="11" rx="3" fill="${col}" stroke="${UI.borderSubtle}" stroke-width="0.6"/>`))
+  body += `<text class="ax" x="${labelW + 16 + HEAT.length * 15 + 3}" y="${ly}">多</text>`
   let peak = { d: -1, h: -1, t: 0 }
   s.heat.forEach((row, d) => row.forEach((c, h) => { if (val(c) > peak.t) peak = { d, h, t: val(c) } }))
   if (peak.d >= 0) {
-    body += `<text x="${W}" y="${ly}" text-anchor="end" fill="${T_DIM}">峰值 ${esc(dayLabel(s.heatDays[peak.d]!))} ${String(peak.h).padStart(2, '0')}:00 · ${fmtV(peak.t)}</text>`
+    body += `<text class="ax" x="${W}" y="${ly}" text-anchor="end">峰值 ${esc(dayLabel(s.heatDays[peak.d]!))} ${String(peak.h).padStart(2, '0')}:00 · <tspan fill="${T_FG}" font-weight="600">${fmtV(peak.t)}</tspan></text>`
   }
-  return chartSvg(W, H, body, tips, `.cell{transition:filter .1s}.cell:hover{filter:brightness(1.3);stroke:${T_FG};stroke-width:1.5}`)
+  return chartSvg(W, H, body, tips, `.ce{fill:${HEAT[0]};stroke:${UI.borderSubtle};stroke-width:.6}.cf{fill:${UI.bg};fill-opacity:.4;stroke:#35332E;stroke-dasharray:2 2}.cell{transition:filter .12s}.cell:hover{filter:brightness(1.26);stroke:${T_FG};stroke-width:1.4}`)
 }
 
 // Daily API-equivalent cost, stacked by kind, for the days given (oldest first).
 function trendSvg(daysIn: DayRow[], W: number): string {
   const s = { days: daysIn }
-  const left = 46, top = 14, bottom = 24, H = tipHeight(6, true) + 8
+  const left = 48, top = 14, bottom = 24, H = tipHeight(6, true) + 8
   const plotW = W - left, plotH = H - top - bottom
   const n = s.days.length
   const slot = plotW / n
-  const barW = Math.max(3, slot * 0.68)
+  const barW = Math.max(3, Math.min(26, slot * 0.68))
   const max = Math.max(1e-9, ...s.days.map(d => d.cost))
   const nice = (v: number) => { const p = 10 ** Math.floor(Math.log10(v)); return Math.ceil(v / p) * p }
   const yMax = nice(max)
   let body = ''
   const tips: Tip[] = []
+  let avgLabel = ''
   for (const f of [0, 0.5, 1]) {
     const y = top + plotH - f * plotH
-    body += `<line x1="${left}" x2="${W}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${T_LINE}"${f > 0 ? ' stroke-dasharray="3 3"' : ''}/>`
-    body += `<text x="${left - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="${T_DIM}">${f === 0 ? '0' : fmtUsd(yMax * f)}</text>`
+    body += `<line x1="${left}" x2="${W}" y1="${f1(y)}" y2="${f1(y)}" stroke="${f === 0 ? UI.borderStrong : T_LINE}"${f > 0 ? ' stroke-dasharray="2 4"' : ''}/>`
+    body += `<text class="ax" x="${left - 7}" y="${f1(y + 3.5)}" text-anchor="end">${f === 0 ? '0' : fmtUsd(yMax * f)}</text>`
   }
   const avg = s.days.reduce((a, d) => a + d.cost, 0) / Math.max(1, s.days.filter(d => d.cost > 0).length)
+  if (avg > 0 && avg <= yMax) {
+    const ay = top + plotH - (avg / yMax) * plotH
+    body += `<line x1="${left}" x2="${W}" y1="${f1(ay)}" y2="${f1(ay)}" stroke="${ACCENT}" stroke-opacity="0.42" stroke-dasharray="4 3"/>`
+    // Drawn last, over the bars, with a halo so the bars do not hide it.
+    avgLabel = `<text x="${W - 2}" y="${f1(Math.max(top + 9, ay - 4))}" text-anchor="end" font-size="9.5" fill="${ACCENT}" stroke="${UI.bg}" stroke-width="3" paint-order="stroke">日均 ${fmtUsd(avg)}</text>`
+  }
   s.days.forEach((d, i) => {
     const cx = left + i * slot + slot / 2
     const isToday = i === n - 1
@@ -915,15 +979,16 @@ function trendSvg(daysIn: DayRow[], W: number): string {
       const h = (d.c[k] / yMax) * plotH
       if (h <= 0) continue
       y -= h
-      body += `<rect x="${(cx - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" fill="${COLORS[k]}" fill-opacity="${isToday ? 1 : 0.82}"/>`
+      body += `<rect x="${f1(cx - barW / 2)}" y="${f1(y)}" width="${f1(barW)}" height="${f1(h)}" fill="${COLORS[k]}" fill-opacity="${isToday ? 1 : 0.86}"/>`
     }
-    if (isToday) body += `<rect x="${(cx - barW / 2 - 2).toFixed(1)}" y="${(y - 2).toFixed(1)}" width="${(barW + 4).toFixed(1)}" height="${(top + plotH - y + 2).toFixed(1)}" rx="2" fill="none" stroke="${ACCENT}" stroke-width="1.2"/>`
+    if (isToday && d.cost > 0) body += `<rect x="${f1(cx - barW / 2 - 2)}" y="${f1(y - 2)}" width="${f1(barW + 4)}" height="${f1(top + plotH - y + 2)}" rx="2.5" fill="none" stroke="${ACCENT}" stroke-opacity="0.9" stroke-width="1.2"/>`
     const every = n <= 10 ? 1 : n <= 31 ? 5 : 15
-    if (i % every === (n - 1) % every || isToday) {
-      body += `<text x="${cx.toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="${isToday ? ACCENT : T_DIM}"${isToday ? ' font-weight="700"' : ''}>${d.date.slice(5).replace('-', '/')}</text>`
+    if (isToday || (i % every === (n - 1) % every && (every === 1 || n - 1 - i >= 2))) {
+      const edge = cx > W - 18 ? `x="${W - 1}" text-anchor="end"` : `x="${f1(cx)}" text-anchor="middle"`
+      body += `<text class="ax" ${edge} y="${H - 7}"${isToday ? ` style="fill:${ACCENT};font-weight:700"` : ''}>${d.date.slice(5).replace('-', '/')}</text>`
     }
     const id = tips.length
-    body += `<rect id="h${id}" class="hv col" x="${(left + i * slot).toFixed(1)}" y="${top}" width="${slot.toFixed(1)}" height="${plotH}" fill="#FFFFFF" fill-opacity="0"/>`
+    body += `<rect id="h${id}" class="hv col" x="${f1(left + i * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" rx="3" fill="#FFFFFF" fill-opacity="0"/>`
     tips.push({
       x: cx, top, bottom: top + plotH, side: slot / 2,
       title: `${dayLabel(d.date)}${isToday ? '（今天）' : ''}  ≈ ${fmtUsd(d.cost)}`,
@@ -937,7 +1002,8 @@ function trendSvg(daysIn: DayRow[], W: number): string {
       note: d.cost > 0 && avg > 0 ? `日均 ≈ ${fmtUsd(avg)} 的 ${Math.round((d.cost / avg) * 100)}%` : undefined,
     })
   })
-  return chartSvg(W, H, body, tips, `.col:hover{fill-opacity:0.06}`)
+  body += avgLabel
+  return chartSvg(W, H, body, tips, `.col{transition:fill-opacity .1s}.col:hover{fill-opacity:0.07}`)
 }
 
 // One cell per day for the days given (oldest first, today last): columns are
@@ -948,11 +1014,11 @@ function calendarSvg(days: DayRow[], W: number, metric: 'tokens' | 'cost' = 'tok
   const wdOf = (date: string) => (new Date(`${date}T12:00:00`).getDay() + 6) % 7
   const lead = days.length ? wdOf(days[0]!.date) : 0
   const cols = Math.ceil((lead + days.length) / 7)
-  const labelW = 26, top = 18, gap = 3
+  const labelW = 26, top = 19, gap = 3
   const cellW = (W - labelW - gap * (cols - 1)) / cols
   const cellH = Math.max(12, Math.min(18, cellW))
   const gridH = 7 * cellH + 6 * gap
-  const H = Math.round(Math.max(top + gridH + 34, tipHeight(4, true) + 8))
+  const H = Math.round(Math.max(top + gridH + 36, tipHeight(4, true) + 8))
   const max = Math.max(1e-9, ...days.map(val))
   const used = days.filter(d => d.requests > 0)
   const avg = used.reduce((a, d) => a + val(d), 0) / Math.max(1, used.length)
@@ -960,7 +1026,7 @@ function calendarSvg(days: DayRow[], W: number, metric: 'tokens' | 'cost' = 'tok
   const tips: Tip[] = []
   ;['一', '三', '五', '日'].forEach(w => {
     const r = '一二三四五六日'.indexOf(w)
-    body += `<text x="0" y="${(top + r * (cellH + gap) + cellH / 2 + 4).toFixed(1)}" fill="${T_DIM}">${w}</text>`
+    body += `<text class="ax" x="0" y="${f1(top + r * (cellH + gap) + cellH / 2 + 3.5)}">${w}</text>`
   })
   let lastMonth = ''
   days.forEach((d, i) => {
@@ -969,7 +1035,7 @@ function calendarSvg(days: DayRow[], W: number, metric: 'tokens' | 'cost' = 'tok
     const x = labelW + col * (cellW + gap), y = top + row * (cellH + gap)
     const month = d.date.slice(5, 7)
     if (month !== lastMonth && row <= 3) {
-      body += `<text x="${f1(x)}" y="11" fill="${T_DIM}">${Number(month)}月</text>`
+      body += `<text class="ax" x="${f1(x)}" y="11" font-weight="600">${Number(month)}月</text>`
       lastMonth = month
     } else if (month !== lastMonth && lastMonth === '') lastMonth = month
     const isToday = i === days.length - 1
@@ -992,28 +1058,28 @@ function calendarSvg(days: DayRow[], W: number, metric: 'tokens' | 'cost' = 'tok
         note: avg > 0 ? `是活跃日均的 ${Math.round((v / avg) * 100)}%` : undefined,
       })
     } else {
-      body += `<rect ${attrs} fill="${HEAT[0]}"${ring}/>`
+      body += `<rect class="ce" ${attrs}${ring}/>`
     }
   })
-  const ly = top + gridH + 22
-  body += `<text x="${labelW}" y="${ly}" fill="${T_DIM}">少</text>`
-  HEAT.forEach((c, i) => (body += `<rect x="${labelW + 16 + i * 15}" y="${ly - 9}" width="11" height="11" rx="2.5" fill="${c}"/>`))
-  body += `<text x="${labelW + 16 + HEAT.length * 15 + 3}" y="${ly}" fill="${T_DIM}">多</text>`
+  const ly = top + gridH + 23
+  body += `<text class="ax" x="${labelW}" y="${ly}">少</text>`
+  HEAT.forEach((c, i) => (body += `<rect x="${labelW + 16 + i * 15}" y="${ly - 9}" width="11" height="11" rx="3" fill="${c}" stroke="${UI.borderSubtle}" stroke-width="0.6"/>`))
+  body += `<text class="ax" x="${labelW + 16 + HEAT.length * 15 + 3}" y="${ly}">多</text>`
   const peak = days.reduce((a, d) => (val(d) > val(a) ? d : a), days[0]!)
   if (peak && val(peak) > 0) {
-    body += `<text x="${W}" y="${ly}" text-anchor="end" fill="${T_DIM}">活跃 ${used.length} / ${days.length} 天 · 峰值 ${esc(dayLabel(peak.date))} ${fmtV(val(peak))}</text>`
+    body += `<text class="ax" x="${W}" y="${ly}" text-anchor="end">活跃 <tspan fill="${T_FG}" font-weight="600">${used.length}</tspan> / ${days.length} 天 · 峰值 ${esc(dayLabel(peak.date))} <tspan fill="${T_FG}" font-weight="600">${fmtV(val(peak))}</tspan></text>`
   }
-  return chartSvg(W, H, body, tips, `.cell{transition:filter .1s}.cell:hover{filter:brightness(1.3);stroke:${T_FG};stroke-width:1.5}`)
+  return chartSvg(W, H, body, tips, `.ce{fill:${HEAT[0]};stroke:${UI.borderSubtle};stroke-width:.6}.cell{transition:filter .12s}.cell:hover{filter:brightness(1.26);stroke:${T_FG};stroke-width:1.4}`)
 }
 
 // Today's 24 hours as bars of the chosen measure; hours to come are dashed.
 function hourSvg(row: HeatCell[], W: number, now: number, metric: 'tokens' | 'cost' = 'cost'): string {
   const val = (c: HeatCell) => (metric === 'cost' ? c.cost : c.tokens)
   const fmtV = (v: number) => (metric === 'cost' ? fmtUsd(v) : fmtTokens(v))
-  const left = 46, top = 12, bottom = 22
+  const left = 48, top = 12, bottom = 23
   const H = Math.max(150, tipHeight(4, true) + 8)
   const plotW = W - left, plotH = H - top - bottom
-  const slot = plotW / 24, barW = Math.max(3, slot * 0.66)
+  const slot = plotW / 24, barW = Math.max(3, Math.min(20, slot * 0.66))
   const max = Math.max(1e-9, ...row.map(val))
   const total = row.reduce((a, c) => a + val(c), 0)
   const nowHour = new Date(now).getHours()
@@ -1021,26 +1087,31 @@ function hourSvg(row: HeatCell[], W: number, now: number, metric: 'tokens' | 'co
   const tips: Tip[] = []
   for (const f of [0, 0.5, 1]) {
     const y = top + plotH - f * plotH
-    body += `<line x1="${left}" x2="${W}" y1="${f1(y)}" y2="${f1(y)}" stroke="${T_LINE}"${f > 0 ? ' stroke-dasharray="3 3"' : ''}/>`
-    body += `<text x="${left - 6}" y="${f1(y + 4)}" text-anchor="end" fill="${T_DIM}">${f === 0 ? '0' : fmtV(max * f)}</text>`
+    body += `<line x1="${left}" x2="${W}" y1="${f1(y)}" y2="${f1(y)}" stroke="${f === 0 ? UI.borderStrong : T_LINE}"${f > 0 ? ' stroke-dasharray="2 4"' : ''}/>`
+    body += `<text class="ax" x="${left - 7}" y="${f1(y + 3.5)}" text-anchor="end">${f === 0 ? '0' : fmtV(max * f)}</text>`
   }
   row.forEach((c, h) => {
     const cx = left + h * slot + slot / 2
-    if (h % 3 === 0 || h === nowHour) {
-      body += `<text x="${f1(cx)}" y="${H - 6}" text-anchor="middle" fill="${h === nowHour ? ACCENT : T_DIM}"${h === nowHour ? ' font-weight="700"' : ''}>${h}</text>`
+    const isNow = h === nowHour
+    if (isNow || (h % 3 === 0 && Math.abs(h - nowHour) > 1)) {
+      body += `<text class="ax" x="${f1(cx)}" y="${H - 6}" text-anchor="middle"${isNow ? ` style="fill:${ACCENT};font-weight:700"` : ''}>${String(h).padStart(2, '0')}</text>`
     }
     if (h > nowHour) {
-      body += `<line x1="${f1(cx - barW / 2)}" x2="${f1(cx + barW / 2)}" y1="${top + plotH - 1}" y2="${top + plotH - 1}" stroke="#3A3A3A" stroke-dasharray="2 2"/>`
+      body += `<line x1="${f1(cx - barW / 2)}" x2="${f1(cx + barW / 2)}" y1="${top + plotH - 1}" y2="${top + plotH - 1}" stroke="${UI.borderStrong}" stroke-dasharray="2 2"/>`
       return
     }
     const bh = (val(c) / max) * plotH
-    if (bh > 0) body += `<rect x="${f1(cx - barW / 2)}" y="${f1(top + plotH - bh)}" width="${f1(barW)}" height="${f1(Math.max(1.5, bh))}" rx="2" fill="${h === nowHour ? ACCENT : '#E07A52'}" fill-opacity="${h === nowHour ? 1 : 0.8}"/>`
+    if (bh > 0) {
+      const hDraw = Math.max(2, bh)
+      const by = top + plotH - hDraw
+      body += `<rect x="${f1(cx - barW / 2)}" y="${f1(by)}" width="${f1(barW)}" height="${f1(hDraw)}" rx="2.5" fill="url(#${isNow ? 'hgn' : 'hg'})"${isNow ? ` stroke="#FFB896" stroke-opacity="0.55" stroke-width="0.9"` : ''}/>`
+    }
     if (c.requests > 0) {
       const id = tips.length
-      body += `<rect id="h${id}" class="hv col" x="${f1(left + h * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" fill="#FFFFFF" fill-opacity="0"/>`
+      body += `<rect id="h${id}" class="hv col" x="${f1(left + h * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" rx="3" fill="#FFFFFF" fill-opacity="0"/>`
       tips.push({
         x: cx, top, bottom: top + plotH, side: slot / 2,
-        title: `今天 ${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00${h === nowHour ? '（进行中）' : ''}`,
+        title: `今天 ${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00${isNow ? '（进行中）' : ''}`,
         rows: [
           { label: 'API 等值', value: `≈ ${fmtUsd(c.cost)}` },
           { label: 'Tokens', value: fmtTokens(c.tokens) },
@@ -1051,7 +1122,10 @@ function hourSvg(row: HeatCell[], W: number, now: number, metric: 'tokens' | 'co
       })
     }
   })
-  return chartSvg(W, H, body, tips, `.col:hover{fill-opacity:0.06}`)
+  const defs =
+    `<linearGradient id="hg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#E5845E" stop-opacity="0.92"/><stop offset="100%" stop-color="#B85633" stop-opacity="0.72"/></linearGradient>` +
+    `<linearGradient id="hgn" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFB088"/><stop offset="100%" stop-color="${ACCENT}"/></linearGradient>`
+  return chartSvg(W, H, body, tips, `.col{transition:fill-opacity .1s}.col:hover{fill-opacity:0.07}`, defs)
 }
 
 // A long ranking goes in several Svgs of RANK_CHUNK rows, each short enough to
@@ -1074,37 +1148,40 @@ function rankCharts(rows: RankRow[], width: number, color: string): { src: strin
 type RankRow = { name: string; mark?: string; cost: number; tokens: number; tip: Tip['rows']; note?: string }
 
 function rankSvg(rows: RankRow[], W: number, color: string, total0?: number, max0?: number): string {
-  const rowH = 32, top = 4
+  const rowH = 34, top = 4
   // Tall enough for the biggest tooltip, which may not leave the frame.
   const tipH = Math.max(0, ...rows.map(r => tipHeight(r.tip.length + 1, !!r.note)))
   const H = Math.max(rowH * rows.length + top + 4, tipH + 8)
   const total = total0 ?? Math.max(1e-9, rows.reduce((a, r) => a + r.cost, 0))
   const max = max0 ?? Math.max(1e-9, ...rows.map(r => r.cost))
   const nameW = Math.min(240, Math.max(130, W * 0.3))
-  const costW = 72, tokW = 64
-  const barX = nameW + 8, barW = Math.max(40, W - barX - costW - tokW - 16)
-  const maxChars = Math.floor(nameW / 7.8)
+  const costW = 74, tokW = 64
+  const barX = nameW + 10, barW = Math.max(40, W - barX - costW - tokW - 18)
+  const maxChars = Math.floor((nameW - 14) / 7.8)
   let body = ''
   const tips: Tip[] = []
   rows.forEach((r, i) => {
     const y = top + i * rowH
     const mid = y + rowH / 2
     const name = r.name.length > maxChars ? r.name.slice(0, maxChars - 1) + '…' : r.name
+    const bw = Math.max(4, (barW * r.cost) / max)
     // One group per row, so hovering its text or bar still hovers the row.
-    body += `<g id="h${i}" class="hv row"><rect class="bg" x="0" y="${y}" width="${W}" height="${rowH - 2}" rx="6" fill="#FFFFFF" fill-opacity="0"/>`
-    body += `<text x="8" y="${mid + 4.5}" font-size="13" font-family="ui-monospace,Consolas,monospace" fill="${T_FG}">${esc(name)}${r.mark ? `<tspan fill="${T_DIM}"> ${esc(r.mark)}</tspan>` : ''}</text>`
-    body += `<rect x="${barX}" y="${mid - 4}" width="${barW}" height="8" rx="4" fill="#2C2C2C"/>`
-    body += `<rect x="${barX}" y="${mid - 4}" width="${Math.max(3, (barW * r.cost) / max).toFixed(1)}" height="8" rx="4" fill="${color}"/>`
-    body += `<text x="${W - costW - 8}" y="${mid + 4}" text-anchor="end" fill="${T_DIM}" style="font-variant-numeric:tabular-nums">${fmtTokens(r.tokens)}</text>`
-    body += `<text x="${W - 8}" y="${mid + 4.5}" text-anchor="end" font-size="13" font-weight="700" fill="#10B981" style="font-variant-numeric:tabular-nums">${fmtUsd(r.cost)}</text></g>`
+    body += `<g id="h${i}" class="hv row"><rect class="bg" x="0" y="${y + 1}" width="${W}" height="${rowH - 4}" rx="7" fill="#FFFFFF" fill-opacity="0"/>`
+    body += `<circle cx="10" cy="${f1(mid)}" r="2.6" fill="${color}" fill-opacity="${i === 0 ? 1 : 0.65}"/>`
+    body += `<text x="19" y="${f1(mid + 4)}" font-size="12.5" font-weight="500" font-family="${MONO}" fill="${T_FG}">${esc(name)}${r.mark ? `<tspan fill="${T_DIM}"> ${esc(r.mark)}</tspan>` : ''}</text>`
+    body += `<rect x="${f1(barX)}" y="${f1(mid - 4)}" width="${f1(barW)}" height="8" rx="4" fill="${UI.track}"/>`
+    body += `<rect x="${f1(barX)}" y="${f1(mid - 4)}" width="${f1(bw)}" height="8" rx="4" fill="url(#rb)"/>`
+    body += `<text x="${W - costW - 10}" y="${f1(mid + 3.5)}" text-anchor="end" font-size="11.5" fill="${T_DIM}" style="font-variant-numeric:tabular-nums">${fmtTokens(r.tokens)}</text>`
+    body += `<text x="${W - 8}" y="${f1(mid + 4)}" text-anchor="end" font-size="13" font-weight="700" fill="${UI.good}" style="font-variant-numeric:tabular-nums">${fmtUsd(r.cost)}</text></g>`
     tips.push({
-      x: barX + Math.min(barW, (barW * r.cost) / max) / 2, top: y, bottom: y + rowH,
+      x: barX + Math.min(barW, bw) / 2, top: y, bottom: y + rowH,
       title: r.name,
       rows: [{ label: '占比', value: `${((r.cost / total) * 100).toFixed(1)}%` }, ...r.tip],
       note: r.note,
     })
   })
-  return chartSvg(W, H, body, tips, `.row:hover .bg{fill-opacity:0.06}`)
+  const defs = `<linearGradient id="rb" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="${color}" stop-opacity="0.72"/><stop offset="100%" stop-color="${color}"/></linearGradient>`
+  return chartSvg(W, H, body, tips, `.row .bg{transition:fill-opacity .12s}.row:hover .bg{fill-opacity:0.06}`, defs)
 }
 
 
@@ -1229,9 +1306,9 @@ export const register: Register = on => {
   // ---- above the prompt: the card, then a one-line strip with the buttons
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const s = await read($, stats)
-    const lv = await read($, live)
-    const c = await read($, call)
     const prefs = cleanSettings(await read($, settings))
+    const lv = forPlan(await read($, live), prefs.plan)
+    const c = await read($, call)
     if (!prefs.showBand) return next(e)
     const isCollapsed = await read($, collapsed)
     if (e.props.hasSurvey || (s === null && lv === null && c === null)) return next(e)
@@ -1245,8 +1322,8 @@ export const register: Register = on => {
     type Part = { key: string; label?: string; value: string; color?: string; note?: string; hot?: boolean }
     const parts: Part[] = []
     if (c?.tokensPerSecond != null) parts.push({ key: 'tps', value: `${Math.round(c.tokensPerSecond)}`, note: 'tok/s' })
-    if (lv?.contextPercent != null) parts.push({ key: 'ctx', label: 'Ctx', value: `${Math.round(lv.contextPercent)}%`, color: lv.contextPercent >= 80 ? levelColor(lv.contextPercent) : '#4F8EF7' })
-    if (hit !== null) parts.push({ key: 'hit', label: 'Cache', value: `${hit.toFixed(1)}%`, color: '#22D3EE' })
+    if (lv?.contextPercent != null) parts.push({ key: 'ctx', label: 'Ctx', value: `${Math.round(lv.contextPercent)}%`, color: lv.contextPercent >= 80 ? levelColor(lv.contextPercent) : UI.info })
+    if (hit !== null) parts.push({ key: 'hit', label: 'Cache', value: `${hit.toFixed(1)}%`, color: UI.cache })
     for (const l of limits) {
       const o = outlook(l, now)
       parts.push({
@@ -1262,8 +1339,8 @@ export const register: Register = on => {
     }
     const period = prefs.stripPeriod
     const periodCost = !s ? 0 : period === 1 ? totalOf(s.cost) : (s.ranges?.find(r => r.days === period)?.cost ?? 0)
-    if (s) parts.push({ key: 'today', label: STRIP_LABEL[period] ?? '今日', value: `≈${fmtUsd(periodCost)}`, color: '#F5B759' })
-    if (s?.error) parts.push({ key: 'err', value: s.error, color: '#EF4444' })
+    if (s) parts.push({ key: 'today', label: STRIP_LABEL[period] ?? '今日', value: `≈${fmtUsd(periodCost)}`, color: UI.warn })
+    if (s?.error) parts.push({ key: 'err', value: s.error, color: UI.danger })
 
     // The band reports its width in columns; on desktop a column is ~13px.
     const cols = typeof e.props.bodyColumns === 'number' ? e.props.bodyColumns : 80
@@ -1274,7 +1351,7 @@ export const register: Register = on => {
     const full = isCollapsed
       ? parts.filter(p => !STRIP_ITEMS.some(([k]) => k === p.key) || prefs.stripItems.includes(p.key))
       : [
-          ...(s ? [{ key: 'session', label: '本会话', value: `≈${fmtUsd(s.sessionCost)}`, color: '#C4A5FF' } as Part] : []),
+          ...(s ? [{ key: 'session', label: '本会话', value: `≈${fmtUsd(s.sessionCost)}`, color: UI.violet } as Part] : []),
           ...parts.filter(p => p.key === 'today' || p.key === 'err'),
         ]
     const shown = fitStrip(full, cols, e.surface === 'terminal')
@@ -1282,13 +1359,13 @@ export const register: Register = on => {
       <Box key="strip" flexDirection="row" alignItems="center" gap={1}>
         <Box flexGrow={1} flexShrink={1} minWidth={0}>
           <Text mono tabular wrap="truncate-end">
-            <Text color={c?.tokensPerSecond != null ? '#34D399' : MUTED}>● </Text>
+            <Text color={c?.tokensPerSecond != null ? UI.good : MUTED}>● </Text>
             {shown.map((p, i) => (
               <Text key={p.key}>
                 {i > 0 ? <Text dimColor> · </Text> : null}
                 {p.label ? <Text dimColor>{p.label} </Text> : null}
                 <Text color={p.color} bold>{p.value}</Text>
-                {p.note ? (p.hot ? <Text color="#EF4444" italic> {p.note}</Text> : <Text dimColor italic> {p.note}</Text>) : null}
+                {p.note ? (p.hot ? <Text color={UI.danger} italic> {p.note}</Text> : <Text dimColor italic> {p.note}</Text>) : null}
               </Text>
             ))}
           </Text>
@@ -1352,7 +1429,8 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
     return <Text size="caption" dimColor>（较早的用量卡，最新的一张在下方）</Text>
   }
   const s = await read($, stats)
-  const lv = await read($, live)
+  const prefs: Settings = cleanSettings(await read($, settings))
+  const lv = forPlan(await read($, live), prefs.plan)
   const el = $.ui.resolve(e)
   const { Box, Text, Button } = el
   const isRich = e.surface === 'desktop' || e.surface === 'mobile'
@@ -1367,6 +1445,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
     const spend = l.kind === 'five_hour' ? s?.spend5h : l.kind === 'seven_day' ? s?.spend7d : null
     const perPct = spend && l.percentUsed >= 1 ? spend.cost / l.percentUsed : null
     const col = levelColor(l.percentUsed)
+    const bCol = levelBorder(l.percentUsed)
     return (
       <Box
         key={`card-${l.kind}`}
@@ -1374,9 +1453,10 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
         gap={2}
         flexGrow={1}
         minWidth={34}
-        padding={1}
+        paddingX={isRich ? 2 : 1}
+        paddingY={1}
         borderStyle="round"
-        borderColor={col}
+        borderColor={bCol}
         alignItems="center"
       >
         {Svg ? (
@@ -1385,7 +1465,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
           <Text color={col} bold>{miniBar(l.percentUsed, 12)} {Math.round(l.percentUsed)}%</Text>
         )}
         <Box flexDirection="column" flexGrow={1}>
-          <Text weight="semibold">{name}</Text>
+          <Text weight="semibold" color={T_FG}>{name}</Text>
           <Text size="heading" weight="bold" color={col} tabular>剩余 {Math.max(0, Math.round(100 - l.percentUsed))}%</Text>
           {o.resetAt !== null && (
             <Text size="footnote" tabular>
@@ -1393,7 +1473,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
             </Text>
           )}
           {o.fullAt !== null ? (
-            <Text size="footnote" color="#EF4444" weight="semibold">⚠ 按平均速度，约 {fmtWhen(o.fullAt)} 用满</Text>
+            <Text size="footnote" color={UI.danger} weight="semibold">⚠ 按平均速度，约 {fmtWhen(o.fullAt)} 用满</Text>
           ) : o.projected !== null ? (
             <Text size="footnote" dimColor>按平均速度，重置时约 {Math.round(o.projected)}%</Text>
           ) : null}
@@ -1409,8 +1489,8 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
   }
 
   const section = (title: string, extra?: string) => (
-    <Box flexDirection="row" justifyContent="space-between" marginTop={1}>
-      <Text weight="semibold">{title}</Text>
+    <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={isRich ? 2 : 1} gap={1} flexWrap="wrap">
+      <Text weight="bold" color={T_FG}>{title}</Text>
       {extra ? <Text size="caption" dimColor>{extra}</Text> : null}
     </Box>
   )
@@ -1421,13 +1501,13 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       flexDirection="column"
       flexGrow={1}
       minWidth={16}
-      paddingX={1}
+      paddingX={isRich ? 2 : 1}
       paddingY={isRich ? 1 : 0}
       borderStyle="round"
-      borderColor={COLORS[k]}
+      borderColor={UI.border}
     >
       <Text size="caption" color={COLORS[k]} weight="semibold">● {LABELS[k]}</Text>
-      <Text size="heading" weight="bold" tabular>{fmtTokens(st.tokens[k])}</Text>
+      <Text size="heading" weight="bold" color={T_FG} tabular>{fmtTokens(st.tokens[k])}</Text>
       <Text size="caption" dimColor tabular>{fmtUsd(st.cost[k])}</Text>
     </Box>
   )
@@ -1435,7 +1515,6 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
   // Charts are laid out at the pane's real width so their text stays 1:1.
   const cols = typeof (e.props as any)?.bodyColumns === 'number' ? (e.props as any).bodyColumns : 60
   const chartW = Math.max(360, Math.min(1600, Math.round(cols * COL_PX - 32)))
-  const prefs: Settings = cleanSettings(await read($, settings))
   const rangeDays = prefs.range
   const rg = s?.ranges?.find(r => r.days === rangeDays) ?? s?.ranges?.[0] ?? null
   const rangeName = (n: number) => (n === 7 ? '近 1 周' : n === 30 ? '近 1 月' : n === 90 ? '近 3 月' : `近 ${n} 天`)
@@ -1464,7 +1543,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
     return (
       <Text size="footnote" tabular>
         <Text dimColor>{label} </Text>
-        <Text color={d > 0 ? '#F59E0B' : '#10B981'} weight="semibold">{d > 0 ? '▲' : '▼'} {Math.abs(Math.round(d))}%</Text>
+        <Text color={d > 0 ? UI.warn : UI.good} weight="semibold">{d > 0 ? '▲' : '▼'} {Math.abs(Math.round(d))}%</Text>
         <Text dimColor> （{fmtUsd(base)}）</Text>
       </Text>
     )
@@ -1489,7 +1568,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
   const setRow = (key: string, label: string, hint: string, control: unknown) => (
     <Box key={key} flexDirection="row" justifyContent="space-between" alignItems="center" gap={2} flexWrap="wrap">
       <Box flexDirection="column" flexShrink={1}>
-        <Text>{label}</Text>
+        <Text weight="semibold" color={T_FG}>{label}</Text>
         <Text size="caption" dimColor>{hint}</Text>
       </Box>
       {control as any}
@@ -1514,14 +1593,14 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       flexDirection="column"
       flexGrow={1}
       minWidth={18}
-      paddingX={1}
+      paddingX={isRich ? 2 : 1}
       paddingY={isRich ? 1 : 0}
       borderStyle="round"
-      borderColor={accent ? '#8B5CF6' : '#3A3A3A'}
+      borderColor={accent ? UI.violetBorder : UI.border}
     >
-      <Text size="caption" dimColor>{label}</Text>
-      <Text size="heading" weight="bold" color={accent ? '#C4A5FF' : '#10B981'} tabular>{value !== null ? `≈ ${fmtUsd(value)}` : '—'}</Text>
-      <Text size="caption" color={sub && planPrice > 0 ? '#C4A5FF' : undefined} dimColor={!(sub && planPrice > 0)} tabular>{sub ?? ' '}</Text>
+      <Text size="caption" color={accent ? UI.violet : undefined} dimColor={!accent} weight={accent ? 'semibold' : undefined}>{label}</Text>
+      <Text size="heading" weight="bold" color={accent ? UI.violet : UI.good} tabular>{value !== null ? `≈ ${fmtUsd(value)}` : '—'}</Text>
+      <Text size="caption" color={sub && planPrice > 0 ? UI.violet : undefined} dimColor={!(sub && planPrice > 0)} weight={sub && planPrice > 0 ? 'semibold' : undefined} tabular>{sub ?? ' '}</Text>
       <Text size="caption" dimColor tabular>{sub2 ?? ' '}</Text>
     </Box>
   )
@@ -1532,13 +1611,13 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       flexDirection="column"
       flexGrow={1}
       minWidth={16}
-      paddingX={1}
+      paddingX={isRich ? 2 : 1}
       paddingY={isRich ? 1 : 0}
       borderStyle="round"
-      borderColor={n === rangeDays ? ACCENT : '#3A3A3A'}
+      borderColor={n === rangeDays ? ACCENT : UI.border}
     >
-      <Text size="caption" dimColor>{label}</Text>
-      <Text size="heading" weight="bold" color="#10B981" tabular>≈ {fmtUsd(cost)}</Text>
+      <Text size="caption" color={n === rangeDays ? ACCENT : undefined} dimColor={n !== rangeDays} weight={n === rangeDays ? 'semibold' : undefined}>{label}</Text>
+      <Text size="heading" weight="bold" color={UI.good} tabular>≈ {fmtUsd(cost)}</Text>
       <Text size="caption" dimColor tabular>{fmtTokens(tokens)} · {requests} 次</Text>
       {n > 1 ? <Text size="caption" dimColor tabular>日均 ≈ {fmtUsd(cost / Math.max(1, active))} · 活跃 {active} 天</Text> : <Text size="caption" dimColor> </Text>}
     </Box>
@@ -1557,7 +1636,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
         {s && (
           <Text tabular>
             <Text dimColor>今日 </Text>
-            <Text color="#10B981" bold>≈ {fmtUsd(todayCost)}</Text>
+            <Text color={UI.good} bold>≈ {fmtUsd(todayCost)}</Text>
             <Text dimColor> · {fmtTokens(todayTokens)}</Text>
           </Text>
         )}
@@ -1568,10 +1647,10 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
   }
 
   return (
-    <Box flexDirection="column" gap={1} padding={1}>
+    <Box flexDirection="column" gap={1} padding={isRich ? 2 : 1}>
       {isRow ? (
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
-        <Text weight="semibold">Claude 用量 <Text size="caption" dimColor>{s ? `· ${fmtClock(s.updatedAt)} 更新，实时` : '· 统计中…'}</Text></Text>
+        <Text weight="bold" color={T_FG}>Claude 用量 <Text size="caption" dimColor>{s ? `· ${fmtClock(s.updatedAt)} 更新，实时` : '· 统计中…'}</Text></Text>
         <Button key="r-open" label="详情" onPress={() => $.ui.open({ id: PANE, title: TITLE })} />
       </Box>
       ) : (
@@ -1590,11 +1669,11 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       </Box>
       )}
       {!isRow && <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1}>
-        <Text weight="semibold">设置</Text>
+        <Text weight="bold" color={T_FG}>设置</Text>
         <Button key="s-fold" label={prefs.settingsOpen ? '收起 ⌃' : '展开 ⌄'} onPress={() => void changeSettings($, { settingsOpen: !prefs.settingsOpen })} />
       </Box>}
       {!isRow && prefs.settingsOpen && (
-      <Box flexDirection="column" gap={1} paddingX={1} paddingY={isRich ? 1 : 0} borderStyle="round" borderColor="#3A3A3A">
+      <Box flexDirection="column" gap={1} paddingX={isRich ? 2 : 1} paddingY={isRich ? 1 : 0} borderStyle="round" borderColor={UI.border}>
         {setRow('s-open', '启动时打开详情', '新会话开始时自动打开这个面板', choices('open', [[false, '关'], [true, '开']] as [boolean, string][], prefs.openOnStart, v => void changeSettings($, { openOnStart: v })))}
         {setRow('s-band', '输入框上方卡片', '关闭后不显示卡片和状态条，可用 /tokens 打开面板', choices('band', [[true, '显示'], [false, '隐藏']] as [boolean, string][], prefs.showBand, v => void changeSettings($, { showBand: v })))}
         {setRow('s-range', '默认范围', '趋势与排行显示的时间范围', choices('range2', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v })))}
@@ -1621,36 +1700,47 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
           {shows('today') && (
             <Box flexDirection="column" gap={1}>
               {section('今日', s.date)}
-              <Box flexDirection="row" gap={3} flexWrap="wrap" alignItems="flex-end">
-                <Box flexDirection="column">
-                  <Text size="caption" dimColor>总用量</Text>
-                  <Text size="title" weight="bold" tabular>{fmtTokens(todayTokens)}</Text>
+              <Box
+                flexDirection="column"
+                gap={1}
+                paddingX={isRich ? 2 : 1}
+                paddingY={isRich ? 1 : 0}
+                borderStyle="round"
+                borderColor={UI.border}
+              >
+                <Box flexDirection="row" gap={3} flexWrap="wrap" alignItems="flex-end">
+                  <Box flexDirection="column">
+                    <Text size="caption" dimColor>总用量</Text>
+                    <Text size="title" weight="bold" color={T_FG} tabular>{fmtTokens(todayTokens)}</Text>
+                  </Box>
+                  <Box flexDirection="column">
+                    <Text size="caption" dimColor>API 等值估算</Text>
+                    <Text size="title" weight="bold" color={UI.good} tabular>≈ {fmtUsd(todayCost)}</Text>
+                  </Box>
+                  <Box flexDirection="column">
+                    <Text size="caption" dimColor>本会话</Text>
+                    <Text size="heading" weight="semibold" color={UI.violet} tabular>{fmtUsd(s.sessionCost)} · {fmtTokens(s.sessionTokens)}</Text>
+                  </Box>
+                  <Box flexDirection="column">
+                    {compare('比昨天', yest ? yest.cost : null)}
+                    {compare('比前 7 天日均', avg7)}
+                  </Box>
                 </Box>
-                <Box flexDirection="column">
-                  <Text size="caption" dimColor>API 等值估算</Text>
-                  <Text size="title" weight="bold" color="#10B981" tabular>≈ {fmtUsd(todayCost)}</Text>
-                </Box>
-                <Box flexDirection="column">
-                  <Text size="caption" dimColor>本会话</Text>
-                  <Text size="heading" weight="semibold" tabular>{fmtUsd(s.sessionCost)} · {fmtTokens(s.sessionTokens)}</Text>
-                </Box>
-                <Box flexDirection="column">
-                  {compare('比昨天', yest ? yest.cost : null)}
-                  {compare('比前 7 天日均', avg7)}
-                </Box>
+                <Text size="footnote" dimColor tabular>
+                  {s.requests} 次请求 · {s.sessions} 个会话记录（含子代理） · 缓存命中率{' '}
+                  {Math.round((s.tokens.cacheRead / Math.max(1, s.tokens.input + s.tokens.cacheWrite + s.tokens.cacheRead)) * 100)}%
+                  {s.requests > 0 ? ` · 每次请求 ≈ ${fmtUsd(todayCost / s.requests)}` : ''}
+                  {todayTokens > 0 ? ` · 输出占 ${((s.tokens.output / todayTokens) * 100).toFixed(1)}%` : ''}
+                  {todayHours[peakHour] && todayHours[peakHour]!.cost > 0 ? ` · 最忙 ${String(peakHour).padStart(2, '0')}:00` : ''}
+                </Text>
               </Box>
-              <Text size="footnote" dimColor tabular>
-                {s.requests} 次请求 · {s.sessions} 个会话记录（含子代理） · 缓存命中率{' '}
-                {Math.round((s.tokens.cacheRead / Math.max(1, s.tokens.input + s.tokens.cacheWrite + s.tokens.cacheRead)) * 100)}%
-                {s.requests > 0 ? ` · 每次请求 ≈ ${fmtUsd(todayCost / s.requests)}` : ''}
-                {todayTokens > 0 ? ` · 输出占 ${((s.tokens.output / todayTokens) * 100).toFixed(1)}%` : ''}
-                {todayHours[peakHour] && todayHours[peakHour]!.cost > 0 ? ` · 最忙 ${String(peakHour).padStart(2, '0')}:00` : ''}
-              </Text>
               <Box flexDirection="row" gap={1} flexWrap="wrap">
                 {KINDS.map(k => tile(k, s))}
               </Box>
 
-              <Text weight="semibold">每小时 · 今天</Text>
+              <Box marginTop={1}>
+                <Text weight="semibold" color={T_FG}>每小时 · 今天</Text>
+              </Box>
               {Svg ? (
                 (() => {
                   const src = fitChart(chartW, W => hourSvg(todayHours, W, now, prefs.heatMetric === 'tokens' ? 'tokens' : 'cost'))
@@ -1662,7 +1752,9 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                 </Text>
               )}
 
-              <Text weight="semibold">今日模型 · {s.models.length} 个</Text>
+              <Box marginTop={1}>
+                <Text weight="semibold" color={T_FG}>今日模型 · {s.models.length} 个</Text>
+              </Box>
               {s.models.length === 0 ? (
                 <Text dimColor>今天还没有用量。</Text>
               ) : Svg ? (
@@ -1684,7 +1776,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                       note: m.isPriced ? undefined : '未知模型，按 Opus 5.5 标价估算',
                     })),
                     chartW,
-                    '#6B8AFD',
+                    UI.model,
                   ).map((c, i) => (
                     <Svg key={`tm-${i}`} source={c.src} width={chartW} height={c.h} alt="今天各模型的用量" isInteractive />
                   ))}
@@ -1694,7 +1786,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                   {s.models.map(m => (
                     <Box key={`tm-${m.model}`} flexDirection="row" justifyContent="space-between">
                       <Text mono>{m.model}{m.isPriced ? '' : ' *'}</Text>
-                      <Text tabular>{m.requests ?? 0} 次 · {fmtTokens(m.tokens)} · <Text color="#10B981" bold>{fmtUsd(m.cost)}</Text></Text>
+                      <Text tabular>{m.requests ?? 0} 次 · {fmtTokens(m.tokens)} · <Text color={UI.good} bold>{fmtUsd(m.cost)}</Text></Text>
                     </Box>
                   ))}
                 </Box>
@@ -1716,12 +1808,12 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
           {shows('value') && (
             <Box flexDirection="column" gap={1}>
           {section('订阅价值', planPrice > 0 ? `${planName} / 月 · 按 API 标价折算` : '选择订阅方案，可算出是订阅费的几倍')}
-          {!isRow && setRow('s-plan', '订阅方案', '按官方月费计算；价格如有变动请以官网为准', choices('plan', PLANS, planPrice, v => void changeSettings($, { plan: v })))}
+          {!isRow && setRow('s-plan', '订阅方案', '按官方月费计算（Max 原 Max 5x，Ultra 原 Max 20x，Ultra 没有 5 小时额度）；价格以官网为准', choices('plan', PLANS, planPrice, v => void changeSettings($, { plan: v })))}
           <Box flexDirection="row" gap={1} flexWrap="wrap">
             {valueTile('v-month', '近 1 月实际用量', month30, times(month30), 'API 等值，过去 30 天', true)}
             {valueTile('v-full-month', '每月额度用满', fullMonth, times(fullMonth), full7 !== null ? `由周额度推算（×30/7）` : '等待周额度读数')}
             {valueTile('v-full-week', '每周额度用满', full7, full7 !== null && planPrice > 0 ? `${((full7 / planPrice) * (30 / 7)).toFixed(1)} 倍（折成月）` : null, l7 && s?.spend7d ? `本周已用 ${Math.round(l7.percentUsed)}% ≈ ${fmtUsd(s.spend7d.cost)}` : '等待周额度读数')}
-            {valueTile('v-full-5h', '5 小时额度用满', full5, null, l5 && s?.spend5h ? `本窗口已用 ${Math.round(l5.percentUsed)}% ≈ ${fmtUsd(s.spend5h.cost)}` : '等待 5 小时额度读数')}
+            {planPrice !== ULTRA && valueTile('v-full-5h', '5 小时额度用满', full5, null, l5 && s?.spend5h ? `本窗口已用 ${Math.round(l5.percentUsed)}% ≈ ${fmtUsd(s.spend5h.cost)}` : '等待 5 小时额度读数')}
           </Box>
           <Text size="footnote" dimColor>
             "用满"按本窗口已花的 API 等值除以已用百分比推算；窗口刚开始或用得很少时误差较大。额度按账户计算，若同一账户在其他设备上使用，这里只统计本机的用量，推算值会偏高。
@@ -1731,8 +1823,8 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
 
           {shows('heat') && (
             <Box flexDirection="column" gap={1}>
-              <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1} gap={1} flexWrap="wrap">
-                <Text weight="semibold">{prefs.heatGrain === 'day' ? '用量热力图 · 近 3 月' : '用量热力图 · 近 7 天'}</Text>
+              <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={isRich ? 2 : 1} gap={1} flexWrap="wrap">
+                <Text weight="bold" color={T_FG}>{prefs.heatGrain === 'day' ? '用量热力图 · 近 3 月' : '用量热力图 · 近 7 天'}</Text>
                 <Box flexDirection="row" gap={1} flexWrap="wrap">
                   {choices('grain2', [['hour', '一格一小时'], ['day', '一格一天']] as ['hour' | 'day', string][], prefs.heatGrain, v => void changeSettings($, { heatGrain: v }))}
                   {choices('heatm', [['tokens', 'Tokens'], ['cost', '费用']] as ['tokens' | 'cost', string][], prefs.heatMetric, v => void changeSettings($, { heatMetric: v }))}
@@ -1773,8 +1865,8 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
             </Box>
           )}
 
-          {(shows('trend') || shows('rank')) && <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1} gap={1} flexWrap="wrap">
-            <Text weight="semibold">范围</Text>
+          {(shows('trend') || shows('rank')) && <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={isRich ? 2 : 1} gap={1} flexWrap="wrap">
+            <Text weight="bold" color={T_FG}>范围</Text>
             {choices('range', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v }))}
           </Box>}
           {shows('trend') && section(`每日趋势 · ${rangeName(rangeDays)}`, rg ? `合计 ≈ ${fmtUsd(rg.cost)} · 活跃 ${rg.activeDays} 天 · 日均 ≈ ${fmtUsd(rg.cost / Math.max(1, rg.activeDays))}` : undefined)}
@@ -1829,7 +1921,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
               {projects.slice(0, 10).map(p => (
                 <Box key={`p-${p.name}`} flexDirection="row" justifyContent="space-between">
                   <Text mono>{p.name}</Text>
-                  <Text tabular>{fmtTokens(p.tokens)} · <Text color="#10B981" bold>{fmtUsd(p.cost)}</Text></Text>
+                  <Text tabular>{fmtTokens(p.tokens)} · <Text color={UI.good} bold>{fmtUsd(p.cost)}</Text></Text>
                 </Box>
               ))}
             </Box>
@@ -1856,7 +1948,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                   note: m.isPriced ? undefined : '未知模型，按 Opus 5.5 标价估算',
                 })),
                 chartW,
-                '#6B8AFD',
+                UI.model,
               ).map((c, i) => (
                 <Svg key={`rank-${i}`} source={c.src} width={chartW} height={c.h} alt={`${rangeName(rangeDays)}各模型的 API 等值费用`} isInteractive />
               ))}
@@ -1866,7 +1958,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
               {models.map(m => (
                 <Box key={`m-${m.model}`} flexDirection="row" justifyContent="space-between">
                   <Text mono>{m.model}{m.isPriced ? '' : ' *'}</Text>
-                  <Text tabular>{fmtTokens(m.tokens)} · <Text color="#10B981" bold>{fmtUsd(m.cost)}</Text></Text>
+                  <Text tabular>{fmtTokens(m.tokens)} · <Text color={UI.good} bold>{fmtUsd(m.cost)}</Text></Text>
                 </Box>
               ))}
             </Box>
@@ -1878,7 +1970,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
               {models.some(m => !m.isPriced) ? ' · * 未知模型按 Opus 5.5 计' : ''}
             </Text>
           </Box>
-          {s.error && <Text color="red">出错：{s.error}</Text>}
+          {s.error && <Text color={UI.danger}>出错：{s.error}</Text>}
         </Box>
       )}
     </Box>

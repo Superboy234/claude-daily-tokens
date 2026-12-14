@@ -260,3 +260,20 @@ test('/tokens-card places a card in the conversation', async ($, on) => {
   expect(placed).toMatch(/^card-/)
   expect(JSON.stringify(r)).toContain('实时用量卡')
 })
+
+test('on the Ultra plan the 5-hour window is left out', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET({ plan: 200 })
+  VALUES.collapsed = true
+  seed(on)
+  const band = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 160 }, surface: 'desktop' } as any)
+  expect(await band.find({ type: 'Text', text: /^5h $/ })).toBeFalsy()
+  expect((await band.find({ type: 'Text', text: /^7d $/ }))?.text).toBe('7d ')
+  await band.unmount()
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await pane.find({ type: 'Text', text: '5 小时额度用满' })).toBeFalsy()
+  expect((await pane.find({ type: 'Text', text: /Ultra \$200 \/ 月/ }))?.text).toContain('Ultra $200')
+  await pane.unmount()
+  VALUES.collapsed = false
+  VALUES.settings = prev
+})
