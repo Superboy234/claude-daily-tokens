@@ -91,6 +91,7 @@ type Bucket = {
 const HORIZON_DAYS = 90 // the longest range; the heat map uses the last 7
 const LIFE_WEEKS = 53 // the lifetime activity grid: this week and the 52 before it
 const TASK_GAP = 30 * 60 * 1000 // a quiet spell this long ends a task
+const SCAN_PARALLEL = 6 // files read at once
 
 const zeroT = (): TokenCounts => ({ input: 0, cacheWrite: 0, cacheRead: 0, output: 0 })
 
@@ -108,6 +109,8 @@ let state = {
   // Per main transcript: the task under way, from a prompt to its last reply.
   tasks: new Map<string, { start: number; last: number; project: string }>(),
   longestTask: null as { ms: number; start: number; project: string } | null,
+  // Per session (path without .jsonl): its file's mtime when its subagents were last listed.
+  subListed: new Map<string, number>(),
 }
 let busy = false
 let turns = 0
@@ -141,6 +144,9 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   const at = Date.parse(e.timestamp)
   if (!Number.isFinite(at)) return
   if (!file.includes('/subagents/')) extendTask(file, at, projectOf(e, file))
+  // A copy of a reply in another session can carry all-zero usage: skip it
+  // without marking the reply seen, so the real copy counts whichever is read first.
+  if (!(u.input_tokens || u.cache_creation_input_tokens || u.cache_read_input_tokens || u.output_tokens)) return
   const key = msg.id ? `${msg.id}:${e.requestId ?? ''}` : null
   if (key) {
     if (state.seen.has(key)) return
@@ -240,25 +246,90 @@ function addPrompt(e: any, file: string) {
   if (Number.isFinite(at)) state.tasks.set(file, { start: at, last: at, project: projectOf(e, file) })
 }
 
+// UTF-8 length of a string, for turning a text read back into a byte offset.
+function utf8Len(str: string): number {
+  let n = 0
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i)
+    if (c < 0x80) n += 1
+    else if (c < 0x800) n += 2
+    else if (c >= 0xd800 && c < 0xdc00 && i + 1 < str.length) { n += 4; i++ }
+    else n += 3
+  }
+  return n
+}
+
+// Hands each line holding "usage" (an API reply) or a user entry that is not a
+// tool result to addEntry / addPrompt. Searching for the markers skips the
+// rest without splitting the text into lines.
+function scanText(text: string, end: number, file: string, isThisSession: boolean, horizon: number) {
+  let nu = -2, np = -2, i = 0
+  while (i < end) {
+    if (nu !== -1 && nu < i) nu = text.indexOf('"usage"', i)
+    if (np !== -1 && np < i) np = text.indexOf('"type":"user"', i)
+    const at = nu < 0 ? np : np < 0 ? nu : Math.min(nu, np)
+    if (at < 0 || at >= end) break
+    const ls = text.lastIndexOf('\n', at) + 1
+    let le = text.indexOf('\n', at)
+    if (le < 0 || le > end) le = end
+    i = le + 1
+    const raw = text.slice(ls, le)
+    if (at === np && at !== nu && raw.includes('"tool_use_id"') && !raw.includes('"usage"')) continue
+    // A reply is written as several lines with one id, and resumed sessions copy
+    // replies: a line whose id was seen needs no parsing, only its time.
+    if (at === nu && skipSeen(raw, file)) continue
+    let e: any
+    try { e = JSON.parse(raw) } catch { continue }
+    if (e?.type === 'user') addPrompt(e, file)
+    else addEntry(e, file, isThisSession, horizon)
+  }
+}
+
+// The bytes of a range up to and through its last newline, read exactly from
+// the range's end when the text read cannot tell (a character cut at the edge).
+async function bytesThroughLastNl($: EngineInterface, file: string, offset: number, length: number, tail: string): Promise<number> {
+  const m = Math.min(length, utf8Len(tail) + 8)
+  const { base64 } = await $.fs.read(file, { as: 'bytes', offset: offset + length - m, length: m })
+  const bytes = (Uint8Array as any).fromBase64(base64) as Uint8Array
+  const nl = bytes.lastIndexOf(0x0a)
+  return nl < 0 ? -1 : length - m + nl + 1
+}
+
+const ID_RE = /"id":"(msg_[^"]+)"/
+const REQ_RE = /"requestId":"([^"]*)"/
+const TS_RE = /"timestamp":"([^"]+)"/
+const CWD_RE = /"cwd":"((?:[^"\\]|\\.)*)"/
+
+// True when the reply on this line was counted already; it still extends the task.
+function skipSeen(raw: string, file: string): boolean {
+  const id = ID_RE.exec(raw)?.[1]
+  if (!id) return false
+  if (!state.seen.has(`${id}:${REQ_RE.exec(raw)?.[1] ?? ''}`)) return false
+  if (!file.includes('/subagents/')) {
+    const at = Date.parse(TS_RE.exec(raw)?.[1] ?? '')
+    if (Number.isFinite(at)) {
+      const cwd = CWD_RE.exec(raw)?.[1]
+      extendTask(file, at, projectOf({ cwd: cwd ? JSON.parse(`"${cwd}"`) : undefined }, file))
+    }
+  }
+  return true
+}
+
+// Reads what was appended since the last scan, as text (no base64 round trip),
+// in ranges of up to 4 MiB that end at the last whole line.
 async function scanFile($: EngineInterface, file: string, size: number, isThisSession: boolean, horizon: number) {
   let offset = state.offsets.get(file) ?? 0
   if (size < offset) offset = 0
-  const decoder = new TextDecoder()
   while (offset < size) {
     const length = Math.min(CHUNK, size - offset)
-    const { base64 } = await $.fs.read(file, { as: 'bytes', offset, length })
-    const bytes = (Uint8Array as any).fromBase64(base64) as Uint8Array
-    const lastNl = bytes.lastIndexOf(0x0a)
+    const text: string = await $.fs.read(file, { offset, length })
+    const lastNl = text.lastIndexOf('\n')
     if (lastNl < 0) break
-    offset += lastNl + 1
-    for (const raw of decoder.decode(bytes.subarray(0, lastNl + 1)).split('\n')) {
-      const isPrompt = raw.includes('"type":"user"') && !raw.includes('"tool_use_id"')
-      if (!isPrompt && !raw.includes('"usage"')) continue
-      let e: any
-      try { e = JSON.parse(raw) } catch { continue }
-      if (e?.type === 'user') addPrompt(e, file)
-      else addEntry(e, file, isThisSession, horizon)
-    }
+    const tail = text.slice(lastNl + 1)
+    const used = tail === '' ? length : !tail.includes('�') ? length - utf8Len(tail) : await bytesThroughLastNl($, file, offset, length, tail)
+    if (used <= 0) break
+    scanText(text, lastNl, file, isThisSession, horizon)
+    offset += used
   }
   state.offsets.set(file, offset)
 }
@@ -583,19 +654,51 @@ async function refresh($: EngineInterface): Promise<void> {
     }
     const mine = transcriptPath.replace(/\\/g, '/').replace(/\.jsonl$/, '')
 
+    // Only files that grew since the last scan, newest first, so today's
+    // figures arrive before the lifetime totals finish on a first scan.
+    type Job = { path: string; size: number; mtimeMs: number; isMine: boolean }
+    const jobs: Job[] = []
     const projects = await $.fs.list(`${root}/projects`)
     for (const project of projects) {
       if (project.kind !== 'dir') continue
       const dir = `${root}/projects/${project.name}`
-      for (const f of await listJsonl($, dir, 0)) {
-        const base = f.path.replace(/\.jsonl$/, '')
+      let entries: { name: string; kind: string; size: number; mtimeMs: number }[]
+      try { entries = await $.fs.list(dir) } catch { continue }
+      const dirs = new Set(entries.filter(f => f.kind === 'dir').map(f => f.name))
+      for (const f of entries) {
+        if (f.kind !== 'file' || !f.name.endsWith('.jsonl')) continue
+        const path = `${dir}/${f.name}`
+        const id = f.name.slice(0, -'.jsonl'.length)
+        const base = `${dir}/${id}`
         const isMine = base === mine
-        await scanFile($, f.path, f.size, isMine, horizon)
-        for (const s of await listJsonl($, `${base}/subagents`, 0)) {
-          await scanFile($, s.path, s.size, isMine, horizon)
+        if (f.size !== state.offsets.get(path)) jobs.push({ path, size: f.size, mtimeMs: f.mtimeMs, isMine })
+        // A session's subagents change only while it is active: list them on the
+        // first scan, when the session's own file changed, or while it is recent.
+        if (!dirs.has(id)) continue
+        const listedAt = state.subListed.get(base)
+        if (listedAt === f.mtimeMs && now - f.mtimeMs > 2 * HOUR) continue
+        state.subListed.set(base, f.mtimeMs)
+        for (const sub of await listJsonl($, `${base}/subagents`, 0)) {
+          if (sub.size !== state.offsets.get(sub.path)) jobs.push({ path: sub.path, size: sub.size, mtimeMs: f.mtimeMs, isMine })
         }
       }
     }
+    jobs.sort((x, y) => y.mtimeMs - x.mtimeMs)
+    const isFirst = state.offsets.size === 0
+    let shownAt = Date.now()
+    let next = 0
+    // A few reads at once: each is a round trip to the host.
+    const worker = async () => {
+      while (next < jobs.length) {
+        const j = jobs[next++]!
+        await scanFile($, j.path, j.size, j.isMine, horizon)
+        if (isFirst && Date.now() - shownAt > 2000) {
+          shownAt = Date.now()
+          await update($, stats, () => snapshot(lv, null))
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(SCAN_PARALLEL, jobs.length) }, worker))
     await update($, stats, () => snapshot(lv, null))
   } catch (err) {
     await update($, stats, () => snapshot(lv, String(err)))
@@ -1183,6 +1286,25 @@ function fmtSpan(ms: number): string {
   return `${Math.floor(m / 60)} 小时 ${m % 60} 分`
 }
 
+const LIFE_MIN_CELL = 14
+
+// The five lifetime figures in one row of equal columns, type scaled to fit.
+function lifeStatsSvg(items: [string, string, string?][], W: number): string {
+  const n = items.length
+  const colW = W / n
+  const vSize = Math.min(24, ...items.map(([v]) => (colW - 14) / Math.max(1, textW(v, 1))))
+  const lSize = Math.min(13, ...items.map(([, l]) => (colW - 10) / Math.max(1, textW(l, 1))))
+  const H = Math.round(vSize + lSize + 34)
+  let body = `<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="${UI.bgTop}" stroke="${UI.border}"/>`
+  items.forEach(([v, l, color], i) => {
+    const cx = colW * i + colW / 2
+    if (i > 0) body += `<line x1="${f1(colW * i)}" x2="${f1(colW * i)}" y1="14" y2="${H - 14}" stroke="${UI.border}"/>`
+    body += `<text x="${f1(cx)}" y="${f1(14 + vSize)}" text-anchor="middle" font-size="${f1(vSize)}" font-weight="700" fill="${color ?? T_FG}" style="font-variant-numeric:tabular-nums">${esc(v)}</text>`
+    body += `<text x="${f1(cx)}" y="${f1(H - 13)}" text-anchor="middle" font-size="${f1(lSize)}" fill="${T_DIM}">${esc(l)}</text>`
+  })
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="${FONT}">${body}</svg>`
+}
+
 const LIFE_MODE_NAME = { day: '每日', week: '每周', total: '累计' } as const
 
 // Each grid cell's value: the day, its week's total, or the running total.
@@ -1205,12 +1327,16 @@ function lifeValues(life: Life, mode: 'day' | 'week' | 'total'): number[] {
 // LIFE_WEEKS weeks. Drawn at the pane's own width (no zoom) so 53 columns stay
 // legible; each active day gets a one-line tooltip to keep the source small.
 function lifeSvg(life: Life, W: number, mode: 'day' | 'week' | 'total', withTips = true): string {
-  const days = life.days
-  const vals = lifeValues(life, mode)
+  // As many whole weeks as fit with cells of at least LIFE_MIN_CELL px; the newest are kept.
+  const gap = 3
+  const fit = Math.floor((W + gap) / (LIFE_MIN_CELL + gap))
+  const weeks = Math.max(4, Math.min(Math.ceil(life.days.length / 7), fit))
+  const from = Math.max(0, (Math.ceil(life.days.length / 7) - weeks) * 7)
+  const days = life.days.slice(from)
+  const vals = lifeValues(life, mode).slice(from)
   const cols = Math.ceil(days.length / 7)
   const top = 20, labelW = 0
-  const gap = W < 640 ? 2 : 3
-  const cell = Math.max(3, Math.min(18, (W - labelW - gap * (cols - 1)) / cols))
+  const cell = Math.max(3, Math.min(20, (W - labelW - gap * (cols - 1)) / cols))
   const gridW = cols * cell + (cols - 1) * gap
   const x0 = labelW + Math.max(0, (W - labelW - gridW) / 2)
   const gridH = 7 * cell + 6 * gap
@@ -1268,7 +1394,7 @@ function lifeSvg(life: Life, W: number, mode: 'day' | 'week' | 'total', withTips
   body += `<text class="ax" x="${f1(x0)}" y="${ly}">少</text>`
   HEAT.forEach((_, i) => (body += `<rect class="c${i}" x="${f1(x0 + 16 + i * 14)}" y="${ly - 9}" width="10" height="10" rx="2"/>`))
   body += `<text class="ax" x="${f1(x0 + 16 + HEAT.length * 14 + 3)}" y="${ly}">多</text>`
-  body += `<text class="ax" x="${f1(x0 + gridW)}" y="${ly}" text-anchor="end">近 ${LIFE_WEEKS} 周 · ${LIFE_MODE_NAME[mode]}</text>`
+  body += `<text class="ax" x="${f1(x0 + gridW)}" y="${ly}" text-anchor="end">近 ${cols} 周 · ${LIFE_MODE_NAME[mode]}</text>`
   const cellCss = HEAT.map((c, i) => `.c${i}{fill:${c}}`).join('') +
     `.c0{stroke:${UI.borderSubtle};stroke-width:.6}.hv:hover{filter:brightness(1.3);stroke:${T_FG};stroke-width:1.2}`
   lastChartH = H
@@ -2049,15 +2175,25 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                   <Text weight="bold" color={T_FG}>生涯用量</Text>
                   {choices('lifem', [['day', '每日'], ['week', '每周'], ['total', '累计']] as ['day' | 'week' | 'total', string][], prefs.lifeMode, v => void changeSettings($, { lifeMode: v }))}
                 </Box>
-                <Box flexDirection="row" flexWrap="wrap" paddingX={1} borderStyle="round" borderColor={UI.border}>
+                {Svg ? (() => {
+                  const src = lifeStatsSvg([
+                    [fmtCn(life.tokens), '累计 Token 数', ACCENT],
+                    [life.best ? fmtCn(life.best.tokens) : '—', '单日最高 Token 数'],
+                    [life.longestTaskMs > 0 ? fmtSpan(life.longestTaskMs) : '—', '最长任务时间'],
+                    [`${life.longestStreak} 天`, '最长连续记录'],
+                    [`${life.currentStreak} 天`, '目前连续记录', life.currentStreak > 0 && life.currentStreak === life.longestStreak ? UI.good : undefined],
+                  ], chartW)
+                  const statH = Number(src.match(/height="(\d+)"/)![1])
+                  return <Svg source={src} width={chartW} height={statH} alt={`累计 ${fmtCn(life.tokens)} tokens，最长连续 ${life.longestStreak} 天，目前连续 ${life.currentStreak} 天`} />
+                })() : <Box flexDirection="row" flexWrap="wrap" paddingX={1} borderStyle="round" borderColor={UI.border}>
                   {stat('l-total', fmtCn(life.tokens), '累计 Token 数', ACCENT)}
                   {stat('l-best', life.best ? fmtCn(life.best.tokens) : '—', '单日最高 Token 数')}
                   {stat('l-task', life.longestTaskMs > 0 ? fmtSpan(life.longestTaskMs) : '—', '最长任务时间')}
                   {stat('l-long', `${life.longestStreak} 天`, '最长连续记录')}
                   {stat('l-now', `${life.currentStreak} 天`, '目前连续记录', life.currentStreak > 0 && life.currentStreak === life.longestStreak ? UI.good : undefined)}
-                </Box>
+                </Box>}
                 {Svg ? (
-                  <Svg source={lifeChart(life, chartW, prefs.lifeMode)} width={chartW} height={drawnH()} alt={`近 ${LIFE_WEEKS} 周的 Token 活动`} isInteractive />
+                  <Svg source={lifeChart(life, chartW, prefs.lifeMode)} width={chartW} height={drawnH()} alt="近几周的 Token 活动" isInteractive />
                 ) : (
                   <Box flexDirection="column">
                     {'一二三四五六日'.split('').map((w, r) => {

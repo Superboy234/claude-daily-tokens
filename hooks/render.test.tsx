@@ -293,6 +293,8 @@ for (const mode of ['day', 'week', 'total']) {
     for (const surface of ['desktop', 'terminal'] as const) {
       const ui = await $.ui.mount({ ...PANE, surface })
       expect((await ui.find({ type: 'Text', text: /^生涯用量$/ }))?.text).toBe('生涯用量')
+      // On desktop the figures are drawn in an Svg.
+      if (surface === 'desktop') { await ui.unmount(); continue }
       expect((await ui.find({ type: 'Text', text: /^164\.4亿$/ }))?.text).toBe('164.4亿')
       expect((await ui.find({ type: 'Text', text: /^17\.9亿$/ }))?.text).toBe('17.9亿')
       expect((await ui.find({ type: 'Text', text: /^9 小时 49 分$/ }))?.text).toBe('9 小时 49 分')
