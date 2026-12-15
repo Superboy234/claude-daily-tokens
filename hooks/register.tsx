@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Call, CostParts, DayRow, HeatCell, LastCall, LimitRow, Live, ModelRow, Settings, Stats, TokenCounts, WindowSpend } from '../types'
+import type { Call, CostParts, DayRow, HeatCell, LastCall, Life, LifeDay, LimitRow, Live, ModelRow, Settings, Stats, TokenCounts, WindowSpend } from '../types'
 
 // Claude usage at a glance: the account's 5-hour and weekly limits (as Claude
 // Code reports them), the context window, and token usage across every local
@@ -20,17 +20,17 @@ const DAY = 24 * HOUR
 const SPAN: Record<string, number> = { five_hour: 5 * HOUR, seven_day: 7 * DAY }
 const LIMIT_NAME: Record<string, string> = { five_hour: '5 小时额度', seven_day: '每周额度', spend_limit: '消费额度' }
 
-const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-5' })
+const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-6' })
 const live = atom({ plugin: 'daily-tokens', key: 'live' } as const, null, { shape: 'live-1' })
 const call = atom({ plugin: 'daily-tokens', key: 'call' } as const, null, { shape: 'call-1' })
 const collapsed = atom({ plugin: 'daily-tokens', key: 'collapsed' } as const, false)
 
 const STRIP_ITEMS: [string, string][] = [['tps', '速度'], ['ctx', '上下文'], ['hit', '缓存'], ['five_hour', '5h'], ['seven_day', '7d']]
 // Pane sections the person may hide.
-const SECTIONS: [string, string][] = [['limits', '额度'], ['today', '今日'], ['estimate', '费用估算'], ['value', '订阅价值'], ['heat', '热力图'], ['trend', '趋势'], ['rank', '排行']]
+const SECTIONS: [string, string][] = [['limits', '额度'], ['today', '今日'], ['estimate', '费用估算'], ['value', '订阅价值'], ['life', '生涯'], ['heat', '热力图'], ['trend', '趋势'], ['rank', '排行']]
 const DEFAULT_SETTINGS: Settings = {
   openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
-  heatGrain: 'hour', stripItems: STRIP_ITEMS.map(([k]) => k), hidden: [], settingsOpen: true,
+  heatGrain: 'hour', stripItems: STRIP_ITEMS.map(([k]) => k), hidden: [], settingsOpen: true, lifeMode: 'day',
 }
 // Monthly list prices of the Claude plans, as the pane offers them.
 // Max was Max 5x; Ultra was Max 20x (renamed 2026-10-30) and has no 5-hour
@@ -46,7 +46,7 @@ function forPlan(lv: Live | null, plan: number): Live | null {
 }
 const STRIP_PERIODS = [1, 7, 30, 90]
 const STRIP_LABEL: Record<number, string> = { 1: '今日', 7: '近 1 周', 30: '近 1 月', 90: '近 3 月' }
-const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-4' })
+const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-5' })
 const SETTINGS_KEY = 'settings-1' // in $.store, shared by every session
 const RANGES = [7, 30, 90]
 
@@ -89,6 +89,8 @@ type Bucket = {
 }
 
 const HORIZON_DAYS = 90 // the longest range; the heat map uses the last 7
+const LIFE_WEEKS = 53 // the lifetime activity grid: this week and the 52 before it
+const TASK_GAP = 30 * 60 * 1000 // a quiet spell this long ends a task
 
 const zeroT = (): TokenCounts => ({ input: 0, cacheWrite: 0, cacheRead: 0, output: 0 })
 
@@ -101,6 +103,11 @@ let state = {
   sessionT: zeroT(),
   sessionCalls: 0,
   lastCall: null as LastCall | null,
+  // Every day on record (all transcripts, not just the horizon), by local date.
+  life: new Map<string, HeatCell>(),
+  // Per main transcript: the task under way, from a prompt to its last reply.
+  tasks: new Map<string, { start: number; last: number; project: string }>(),
+  longestTask: null as { ms: number; start: number; project: string } | null,
 }
 let busy = false
 let turns = 0
@@ -132,7 +139,8 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   const model = String(msg.model ?? 'unknown').replace(/\[.*\]$/, '')
   if (model === '<synthetic>') return
   const at = Date.parse(e.timestamp)
-  if (!Number.isFinite(at) || at < horizon) return
+  if (!Number.isFinite(at)) return
+  if (!file.includes('/subagents/')) extendTask(file, at, projectOf(e, file))
   const key = msg.id ? `${msg.id}:${e.requestId ?? ''}` : null
   if (key) {
     if (state.seen.has(key)) return
@@ -156,6 +164,13 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   }
   const tokens = input + write + readT + output
   const cost = c.input + c.cacheWrite + c.cacheRead + c.output
+  const date = localDate(new Date(at))
+  const ld = state.life.get(date) ?? { tokens: 0, cost: 0, requests: 0 }
+  ld.tokens += tokens
+  ld.cost += cost
+  ld.requests += 1
+  state.life.set(date, ld)
+  if (at < horizon) return
 
   const k = Math.floor(at / BUCKET) * BUCKET
   let b = state.buckets.get(k)
@@ -200,6 +215,31 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   }
 }
 
+// A task runs from a prompt to the last reply before the next prompt; a quiet
+// spell longer than TASK_GAP (the person away, a background wake-up) ends it.
+function extendTask(file: string, at: number, project: string) {
+  const t = state.tasks.get(file)
+  if (!t || at < t.start) return
+  if (at - t.last > TASK_GAP) {
+    state.tasks.set(file, { start: at, last: at, project })
+    return
+  }
+  t.last = Math.max(t.last, at)
+  const ms = t.last - t.start
+  if (!state.longestTask || ms > state.longestTask.ms) state.longestTask = { ms, start: t.start, project: t.project }
+}
+
+// A prompt the person typed (not a tool result or an injected meta line) starts a task.
+function addPrompt(e: any, file: string) {
+  if (e?.type !== 'user' || e.isMeta || e.isSidechain || typeof e.timestamp !== 'string') return
+  if (file.includes('/subagents/')) return
+  const content = e.message?.content
+  const typed = typeof content === 'string' ? !content.startsWith('<') : Array.isArray(content) && content.some((b: any) => b?.type === 'text' && !String(b.text ?? '').startsWith('<'))
+  if (!typed) return
+  const at = Date.parse(e.timestamp)
+  if (Number.isFinite(at)) state.tasks.set(file, { start: at, last: at, project: projectOf(e, file) })
+}
+
 async function scanFile($: EngineInterface, file: string, size: number, isThisSession: boolean, horizon: number) {
   let offset = state.offsets.get(file) ?? 0
   if (size < offset) offset = 0
@@ -212,10 +252,12 @@ async function scanFile($: EngineInterface, file: string, size: number, isThisSe
     if (lastNl < 0) break
     offset += lastNl + 1
     for (const raw of decoder.decode(bytes.subarray(0, lastNl + 1)).split('\n')) {
-      if (!raw.includes('"usage"')) continue
+      const isPrompt = raw.includes('"type":"user"') && !raw.includes('"tool_use_id"')
+      if (!isPrompt && !raw.includes('"usage"')) continue
       let e: any
       try { e = JSON.parse(raw) } catch { continue }
-      addEntry(e, file, isThisSession, horizon)
+      if (e?.type === 'user') addPrompt(e, file)
+      else addEntry(e, file, isThisSession, horizon)
     }
   }
   state.offsets.set(file, offset)
@@ -364,9 +406,64 @@ function snapshot(lv: Live | null, error: string | null): Stats {
     lastCall: state.lastCall,
     sessions: files.size,
     requests,
+    life: lifeOf(now),
     spend5h: spendSince(windowStart(l5, 'five_hour', now)),
     spend7d: spendSince(windowStart(l7, 'seven_day', now)),
     error,
+  }
+}
+
+const dayNo = (date: string) => Math.round(Date.parse(`${date}T00:00:00Z`) / DAY)
+
+// Totals over every day on record, the streaks, and the last LIFE_WEEKS weeks
+// (Monday first) for the activity grid.
+function lifeOf(now: number): Life {
+  let tokens = 0, cost = 0, requests = 0
+  let best: Life['best'] = null
+  const dates = [...state.life.keys()].filter(d => state.life.get(d)!.requests > 0).sort()
+  for (const d of dates) {
+    const v = state.life.get(d)!
+    tokens += v.tokens
+    cost += v.cost
+    requests += v.requests
+    if (!best || v.tokens > best.tokens) best = { date: d, tokens: v.tokens, cost: v.cost }
+  }
+  let longestStreak = 0, run = 0, prev = NaN
+  for (const d of dates) {
+    const n = dayNo(d)
+    run = n === prev + 1 ? run + 1 : 1
+    prev = n
+    longestStreak = Math.max(longestStreak, run)
+  }
+  const active = new Set(dates)
+  const today = localDate(new Date(now))
+  let currentStreak = 0
+  let cursor = midnight(now)
+  if (!active.has(today)) cursor = midnight(cursor - DAY / 2)
+  while (active.has(localDate(new Date(cursor)))) {
+    currentStreak += 1
+    cursor = midnight(cursor - DAY / 2)
+  }
+  const wd = (new Date(now).getDay() + 6) % 7
+  const first = midnight(midnight(now) - (wd + (LIFE_WEEKS - 1) * 7) * DAY + DAY / 2)
+  const days: LifeDay[] = []
+  for (let t = first; t <= now; t = midnight(t + DAY + DAY / 2)) {
+    const date = localDate(new Date(t))
+    const v = state.life.get(date)
+    days.push({ date, tokens: v?.tokens ?? 0, cost: v?.cost ?? 0, requests: v?.requests ?? 0 })
+  }
+  const lt = state.longestTask
+  return {
+    tokens, cost, requests,
+    activeDays: dates.length,
+    firstDate: dates[0] ?? null,
+    best,
+    longestTaskMs: lt?.ms ?? 0,
+    longestTaskAt: lt?.start ?? null,
+    longestTaskProject: lt?.project ?? null,
+    longestStreak,
+    currentStreak,
+    days,
   }
 }
 
@@ -427,6 +524,7 @@ function cleanSettings(v: any): Settings {
     stripItems: Array.isArray(o.stripItems) ? STRIP_ITEMS.map(([k]) => k).filter(k => o.stripItems.includes(k)) : DEFAULT_SETTINGS.stripItems,
     hidden: Array.isArray(o.hidden) ? SECTIONS.map(([k]) => k).filter(k => o.hidden.includes(k)) : [],
     settingsOpen: typeof o.settingsOpen === 'boolean' ? o.settingsOpen : DEFAULT_SETTINGS.settingsOpen,
+    lifeMode: o.lifeMode === 'week' || o.lifeMode === 'total' ? o.lifeMode : 'day',
   }
 }
 
@@ -489,11 +587,11 @@ async function refresh($: EngineInterface): Promise<void> {
     for (const project of projects) {
       if (project.kind !== 'dir') continue
       const dir = `${root}/projects/${project.name}`
-      for (const f of await listJsonl($, dir, horizon)) {
+      for (const f of await listJsonl($, dir, 0)) {
         const base = f.path.replace(/\.jsonl$/, '')
         const isMine = base === mine
         await scanFile($, f.path, f.size, isMine, horizon)
-        for (const s of await listJsonl($, `${base}/subagents`, horizon)) {
+        for (const s of await listJsonl($, `${base}/subagents`, 0)) {
           await scanFile($, s.path, s.size, isMine, horizon)
         }
       }
@@ -1070,6 +1168,122 @@ function calendarSvg(days: DayRow[], W: number, metric: 'tokens' | 'cost' = 'tok
     body += `<text class="ax" x="${W}" y="${ly}" text-anchor="end">活跃 <tspan fill="${T_FG}" font-weight="600">${used.length}</tspan> / ${days.length} 天 · 峰值 ${esc(dayLabel(peak.date))} <tspan fill="${T_FG}" font-weight="600">${fmtV(val(peak))}</tspan></text>`
   }
   return chartSvg(W, H, body, tips, `.ce{fill:${HEAT[0]};stroke:${UI.borderSubtle};stroke-width:.6}.cell{transition:filter .12s}.cell:hover{filter:brightness(1.26);stroke:${T_FG};stroke-width:1.4}`)
+}
+
+// Token counts the Chinese way: 万 and 亿.
+function fmtCn(n: number): string {
+  if (n >= 1e8) return `${(n / 1e8).toFixed(1)}亿`
+  if (n >= 1e4) return `${(n / 1e4).toFixed(1)}万`
+  return String(Math.round(n))
+}
+
+function fmtSpan(ms: number): string {
+  const m = Math.round(ms / 60000)
+  if (m < 60) return `${m} 分`
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`
+}
+
+const LIFE_MODE_NAME = { day: '每日', week: '每周', total: '累计' } as const
+
+// Each grid cell's value: the day, its week's total, or the running total.
+function lifeValues(life: Life, mode: 'day' | 'week' | 'total'): number[] {
+  const days = life.days
+  if (mode === 'day') return days.map(d => d.tokens)
+  if (mode === 'week') {
+    const out: number[] = []
+    for (let i = 0; i < days.length; i += 7) {
+      const sum = days.slice(i, i + 7).reduce((a, d) => a + d.tokens, 0)
+      for (let j = i; j < Math.min(days.length, i + 7); j++) out.push(sum)
+    }
+    return out
+  }
+  let run = life.tokens - days.reduce((a, d) => a + d.tokens, 0)
+  return days.map(d => (run += d.tokens))
+}
+
+// The lifetime activity grid: weeks as columns (Monday first), the last
+// LIFE_WEEKS weeks. Drawn at the pane's own width (no zoom) so 53 columns stay
+// legible; each active day gets a one-line tooltip to keep the source small.
+function lifeSvg(life: Life, W: number, mode: 'day' | 'week' | 'total', withTips = true): string {
+  const days = life.days
+  const vals = lifeValues(life, mode)
+  const cols = Math.ceil(days.length / 7)
+  const top = 20, labelW = 0
+  const gap = W < 640 ? 2 : 3
+  const cell = Math.max(3, Math.min(18, (W - labelW - gap * (cols - 1)) / cols))
+  const gridW = cols * cell + (cols - 1) * gap
+  const x0 = labelW + Math.max(0, (W - labelW - gridW) / 2)
+  const gridH = 7 * cell + 6 * gap
+  const H = Math.round(Math.max(top + gridH + 30, 96))
+  const max = Math.max(1e-9, ...vals)
+  const lo = mode === 'total' ? Math.min(...vals.filter(v => v > 0), max) : 0
+  const levelOf = (v: number) => {
+    if (v <= 0) return 0
+    const f = mode === 'total' ? (max > lo ? (v - lo) / (max - lo) : 1) : Math.sqrt(v / max)
+    return Math.max(1, Math.min(5, Math.ceil(f * 5)))
+  }
+  const today = days.length - 1
+  const rx = cell >= 10 ? 3 : 2
+  let body = ''
+  let css = ''
+  let layer = ''
+  let tipN = 0
+  let lastMonth = ''
+  days.forEach((d, i) => {
+    const col = Math.floor(i / 7), row = i % 7
+    const x = x0 + col * (cell + gap), y = top + row * (cell + gap)
+    const month = d.date.slice(5, 7)
+    if (row === 0 && month !== lastMonth) {
+      // The first column's month is labelled only when the next month starts well after it.
+      const nextAt = days.findIndex((o, j) => j > i && o.date.slice(5, 7) !== month)
+      const roomy = col > 0 || nextAt < 0 || nextAt >= 21
+      const anchor = x + 24 > W ? ` x="${W}" text-anchor="end"` : ` x="${f1(x)}"`
+      if (roomy) body += `<text class="ax"${anchor} y="12">${Number(month)}月</text>`
+      lastMonth = month
+    }
+    const v = vals[i]!
+    const lv = mode === 'day' && d.requests === 0 ? 0 : levelOf(v)
+    const ring = i === today ? ` stroke="${ACCENT}" stroke-width="1.5"` : ''
+    const geo = `x="${f1(x)}" y="${f1(y)}" width="${f1(cell)}" height="${f1(cell)}" rx="${rx}"`
+    const hasTip = withTips && (d.requests > 0 || (mode !== 'day' && v > 0))
+    if (!hasTip) {
+      body += `<rect class="c${lv}" ${geo}${ring}/>`
+      return
+    }
+    const id = tipN++
+    body += `<rect id="h${id}" class="hv c${lv}" ${geo}${ring}/>`
+    const md = `${Number(d.date.slice(5, 7))}月${Number(d.date.slice(8))}日`
+    const title = mode === 'week' ? `${md} 那周` : mode === 'total' ? `截至 ${md}` : `${md} 周${WEEK[new Date(`${d.date}T12:00:00`).getDay()]}`
+    const line = mode === 'day' ? `${fmtCn(d.tokens)} tokens · ${fmtUsd(d.cost)} · ${d.requests} 次` : `${fmtCn(v)} tokens`
+    const w = Math.ceil(Math.max(textW(title, TIP.title), textW(line, TIP.label)) + 24)
+    const h = 44
+    let tx = x + cell / 2 - w / 2, ty = y - h - 6
+    if (ty < 2) ty = y + cell + 6
+    tx = Math.max(2, Math.min(W - w - 2, tx))
+    ty = Math.max(2, Math.min(H - h - 2, ty))
+    css += `svg:has(#h${id}:hover) #t${id}{opacity:1}`
+    layer += `<g id="t${id}" class="tp" transform="translate(${f1(tx)} ${f1(ty)})"><rect class="tb" width="${w}" height="${h}" rx="8"/><text class="tt" x="12" y="19">${esc(title)}</text><text class="tl" x="12" y="36">${esc(line)}</text></g>`
+  })
+  const ly = top + gridH + 21
+  body += `<text class="ax" x="${f1(x0)}" y="${ly}">少</text>`
+  HEAT.forEach((_, i) => (body += `<rect class="c${i}" x="${f1(x0 + 16 + i * 14)}" y="${ly - 9}" width="10" height="10" rx="2"/>`))
+  body += `<text class="ax" x="${f1(x0 + 16 + HEAT.length * 14 + 3)}" y="${ly}">多</text>`
+  body += `<text class="ax" x="${f1(x0 + gridW)}" y="${ly}" text-anchor="end">近 ${LIFE_WEEKS} 周 · ${LIFE_MODE_NAME[mode]}</text>`
+  const cellCss = HEAT.map((c, i) => `.c${i}{fill:${c}}`).join('') +
+    `.c0{stroke:${UI.borderSubtle};stroke-width:.6}.hv:hover{filter:brightness(1.3);stroke:${T_FG};stroke-width:1.2}`
+  lastChartH = H
+  chartZoom = 1
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="${FONT}" font-size="12" fill="${T_FG}">` +
+    `<defs><filter id="sh" x="-20%" y="-20%" width="140%" height="160%"><feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000" flood-opacity="0.6"/></filter></defs>` +
+    `<style>${TIP_CSS}${cellCss}${css}</style>` + body + layer + '</svg>'
+  )
+}
+
+// The grid at the pane's width; without tooltips if they would pass the cap on an Svg's source.
+function lifeChart(life: Life, width: number, mode: 'day' | 'week' | 'total'): string {
+  const src = lifeSvg(life, width, mode)
+  return src.length <= 128000 ? src : lifeSvg(life, width, mode, false)
 }
 
 // Today's 24 hours as bars of the chosen measure; hours to come are dashed.
@@ -1820,6 +2034,54 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
           </Text>
             </Box>
           )}
+
+          {shows('life') && s.life && (() => {
+            const life = s.life
+            const stat = (key: string, value: string, label: string, color?: string) => (
+              <Box key={key} flexDirection="column" alignItems="center" flexGrow={1} minWidth={14} paddingY={isRich ? 1 : 0}>
+                <Text size="heading" weight="bold" color={color ?? T_FG} tabular>{value}</Text>
+                <Text size="caption" dimColor>{label}</Text>
+              </Box>
+            )
+            return (
+              <Box flexDirection="column" gap={1}>
+                <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={isRich ? 2 : 1} gap={1} flexWrap="wrap">
+                  <Text weight="bold" color={T_FG}>生涯用量</Text>
+                  {choices('lifem', [['day', '每日'], ['week', '每周'], ['total', '累计']] as ['day' | 'week' | 'total', string][], prefs.lifeMode, v => void changeSettings($, { lifeMode: v }))}
+                </Box>
+                <Box flexDirection="row" flexWrap="wrap" paddingX={1} borderStyle="round" borderColor={UI.border}>
+                  {stat('l-total', fmtCn(life.tokens), '累计 Token 数', ACCENT)}
+                  {stat('l-best', life.best ? fmtCn(life.best.tokens) : '—', '单日最高 Token 数')}
+                  {stat('l-task', life.longestTaskMs > 0 ? fmtSpan(life.longestTaskMs) : '—', '最长任务时间')}
+                  {stat('l-long', `${life.longestStreak} 天`, '最长连续记录')}
+                  {stat('l-now', `${life.currentStreak} 天`, '目前连续记录', life.currentStreak > 0 && life.currentStreak === life.longestStreak ? UI.good : undefined)}
+                </Box>
+                {Svg ? (
+                  <Svg source={lifeChart(life, chartW, prefs.lifeMode)} width={chartW} height={drawnH()} alt={`近 ${LIFE_WEEKS} 周的 Token 活动`} isInteractive />
+                ) : (
+                  <Box flexDirection="column">
+                    {'一二三四五六日'.split('').map((w, r) => {
+                      const vals = lifeValues(life, prefs.lifeMode)
+                      const max = Math.max(1, ...vals)
+                      const cells: string[] = []
+                      for (let i = r; i < life.days.length; i += 7) {
+                        const v = vals[i]!
+                        cells.push(v > 0 ? '░▒▓█'[Math.min(3, Math.floor(Math.sqrt(v / max) * 4))]! : '·')
+                      }
+                      return <Text key={`life-${w}`} mono>{w} {cells.join('')}</Text>
+                    })}
+                  </Box>
+                )}
+                <Text size="footnote" dimColor tabular>
+                  累计 ≈ {fmtUsd(life.cost)}（API 等值）· {life.requests.toLocaleString()} 次请求 · 活跃 {life.activeDays} 天
+                  {life.firstDate ? ` · 自 ${life.firstDate} 起` : ''}
+                  {life.best ? ` · 单日最高在 ${life.best.date}` : ''}
+                  {life.longestTaskAt !== null ? ` · 最长任务 ${localDate(new Date(life.longestTaskAt))}${life.longestTaskProject ? `（${life.longestTaskProject}）` : ''}` : ''}
+                  。只统计本机还保留的会话记录。
+                </Text>
+              </Box>
+            )
+          })()}
 
           {shows('heat') && (
             <Box flexDirection="column" gap={1}>

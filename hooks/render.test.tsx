@@ -42,6 +42,13 @@ const S = {
   sessions: 3,
   requests: 42,
   error: null,
+  life: {
+    tokens: 16440000000, cost: 9876.5, requests: 54321, activeDays: 80, firstDate: '2026-09-27',
+    best: { date: '2026-11-20', tokens: 1790000000, cost: 1200 },
+    longestTaskMs: (9 * 60 + 49) * 60000, longestTaskAt: Date.parse('2026-11-02T10:00:00Z'), longestTaskProject: 'web-app',
+    longestStreak: 80, currentStreak: 80,
+    days: Array.from({ length: 371 }, (_, i) => ({ date: new Date(Date.UTC(2025, 11, 1) + i * 86400000).toISOString().slice(0, 10), tokens: i > 290 ? 2e8 + i * 1e6 : 0, cost: i > 290 ? 100 : 0, requests: i > 290 ? 300 : 0 })),
+  },
 }
 
 const reset5 = new Date(Date.now() + 4.25 * 3600e3).toISOString()
@@ -61,14 +68,14 @@ const C = {
   newTokens: 2665, cachedTokens: 294846, stepHit: 99.1, turnMs: 8160, turns: 118,
 }
 const SET = (o: Record<string, unknown> = {}) => ({
-  shape: 'settings-4',
+  shape: 'settings-5',
   value: {
     openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
-    heatGrain: 'hour', stripItems: ['tps', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], settingsOpen: true, ...o,
+    heatGrain: 'hour', stripItems: ['tps', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], settingsOpen: true, lifeMode: 'day', ...o,
   },
 })
 const VALUES: Record<string, unknown> = {
-  stats: { shape: 'stats-5', value: S },
+  stats: { shape: 'stats-6', value: S },
   live: { shape: 'live-1', value: L },
   call: { shape: 'call-1', value: C },
   collapsed: false,
@@ -277,3 +284,21 @@ test('on the Ultra plan the 5-hour window is left out', async ($, on) => {
   VALUES.collapsed = false
   VALUES.settings = prev
 })
+
+for (const mode of ['day', 'week', 'total']) {
+  test(`the pane sums lifetime usage, streaks and the longest task (${mode})`, async ($, on) => {
+    const prev = VALUES.settings
+    VALUES.settings = SET({ lifeMode: mode })
+    seed(on)
+    for (const surface of ['desktop', 'terminal'] as const) {
+      const ui = await $.ui.mount({ ...PANE, surface })
+      expect((await ui.find({ type: 'Text', text: /^生涯用量$/ }))?.text).toBe('生涯用量')
+      expect((await ui.find({ type: 'Text', text: /^164\.4亿$/ }))?.text).toBe('164.4亿')
+      expect((await ui.find({ type: 'Text', text: /^17\.9亿$/ }))?.text).toBe('17.9亿')
+      expect((await ui.find({ type: 'Text', text: /^9 小时 49 分$/ }))?.text).toBe('9 小时 49 分')
+      expect((await ui.find({ type: 'Text', text: /^目前连续记录$/ }))?.text).toBe('目前连续记录')
+      await ui.unmount()
+    }
+    VALUES.settings = prev
+  })
+}

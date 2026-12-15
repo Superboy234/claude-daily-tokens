@@ -73,6 +73,32 @@ export type RangeAgg = {
   projects: ProjectRow[]
 }
 
+export type LifeDay = {
+  date: string
+  tokens: number
+  cost: number
+  requests: number
+}
+
+/** Every day on record in the local transcripts (Claude Code may have deleted older ones). */
+export type Life = {
+  tokens: number
+  cost: number
+  requests: number
+  activeDays: number
+  firstDate: string | null
+  best: { date: string; tokens: number; cost: number } | null
+  /** The longest task: from a typed prompt to the last reply before a quiet spell or the next prompt. */
+  longestTaskMs: number
+  longestTaskAt: number | null
+  longestTaskProject: string | null
+  longestStreak: number
+  /** Days in a row up to today (or yesterday, while today has no use yet). */
+  currentStreak: number
+  /** The activity grid: from the Monday 52 weeks before this week's to today. */
+  days: LifeDay[]
+}
+
 export type Settings = {
   /** Open the details pane when a session starts. */
   openOnStart: boolean
@@ -94,6 +120,8 @@ export type Settings = {
   hidden: string[]
   /** Whether the pane's settings section is unfolded. */
   settingsOpen: boolean
+  /** What the lifetime grid colours: each day, each week's total, or the running total. */
+  lifeMode: 'day' | 'week' | 'total'
 }
 
 export type Stats = {
@@ -118,6 +146,7 @@ export type Stats = {
   lastCall: LastCall | null
   sessions: number
   requests: number
+  life: Life
   spend5h: WindowSpend | null
   spend7d: WindowSpend | null
   error: string | null
