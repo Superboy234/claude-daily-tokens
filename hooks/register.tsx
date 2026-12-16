@@ -27,7 +27,7 @@ const collapsed = atom({ plugin: 'daily-tokens', key: 'collapsed' } as const, fa
 
 const STRIP_ITEMS: [string, string][] = [['tps', '速度'], ['ctx', '上下文'], ['hit', '缓存'], ['five_hour', '5h'], ['seven_day', '7d']]
 // Pane sections the person may hide.
-const SECTIONS: [string, string][] = [['limits', '额度'], ['today', '今日'], ['estimate', '费用估算'], ['value', '订阅价值'], ['life', '生涯'], ['heat', '热力图'], ['trend', '趋势'], ['rank', '排行']]
+const SECTIONS: [string, string][] = [['limits', '额度'], ['today', '今日'], ['week', '本周'], ['estimate', '费用估算'], ['value', '订阅价值'], ['life', '生涯'], ['heat', '热力图'], ['trend', '趋势'], ['rank', '排行']]
 const DEFAULT_SETTINGS: Settings = {
   openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
   heatGrain: 'hour', stripItems: STRIP_ITEMS.map(([k]) => k), hidden: [], settingsOpen: true, lifeMode: 'day',
@@ -1147,7 +1147,7 @@ function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = '
 }
 
 // Daily API-equivalent cost, stacked by kind, for the days given (oldest first).
-function trendSvg(daysIn: DayRow[], W: number): string {
+function trendSvg(daysIn: DayRow[], W: number, labelOf?: (date: string) => string): string {
   const s = { days: daysIn }
   const left = 48, top = 14, bottom = 24, H = tipHeight(6, true) + 8
   const plotW = W - left, plotH = H - top - bottom
@@ -1186,7 +1186,7 @@ function trendSvg(daysIn: DayRow[], W: number): string {
     const every = n <= 10 ? 1 : n <= 31 ? 5 : 15
     if (isToday || (i % every === (n - 1) % every && (every === 1 || n - 1 - i >= 2))) {
       const edge = cx > W - 18 ? `x="${W - 1}" text-anchor="end"` : `x="${f1(cx)}" text-anchor="middle"`
-      body += `<text class="ax" ${edge} y="${H - 7}"${isToday ? ` style="fill:${ACCENT};font-weight:700"` : ''}>${d.date.slice(5).replace('-', '/')}</text>`
+      body += `<text class="ax" ${edge} y="${H - 7}"${isToday ? ` style="fill:${ACCENT};font-weight:700"` : ''}>${labelOf ? labelOf(d.date) : d.date.slice(5).replace('-', '/')}</text>`
     }
     const id = tips.length
     body += `<rect id="h${id}" class="hv col" x="${f1(left + i * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" rx="3" fill="#FFFFFF" fill-opacity="0"/>`
@@ -1877,9 +1877,9 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
   const avg7 = before.length ? before.reduce((a, d) => a + d.cost, 0) / before.length : null
   const todayHours = s?.heat?.[s.heat.length - 1] ?? []
   const peakHour = todayHours.reduce((best, c, h) => (c.cost > (todayHours[best]?.cost ?? 0) ? h : best), 0)
-  const compare = (label: string, base: number | null) => {
+  const compare = (label: string, base: number | null, value = todayCost) => {
     if (base === null || base <= 0) return <Text size="footnote" dimColor>{label} —</Text>
-    const d = ((todayCost - base) / base) * 100
+    const d = ((value - base) / base) * 100
     return (
       <Text size="footnote" tabular>
         <Text dimColor>{label} </Text>
@@ -1888,6 +1888,27 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       </Text>
     )
   }
+
+  // This calendar week, Monday to today, from the daily rows.
+  const weekDay = (new Date(now).getDay() + 6) % 7
+  const thisWeek = s ? s.days.slice(-(weekDay + 1)) : []
+  const sumOf = (rows: DayRow[]) => {
+    const t = zeroT(), c = zeroT()
+    let requests = 0
+    for (const d of rows) {
+      for (const k of KINDS) { t[k] += d.t[k]; c[k] += d.c[k] }
+      requests += d.requests
+    }
+    return { tokens: t, cost: c, requests, total: totalOf(c), totalT: totalOf(t) }
+  }
+  const wk = sumOf(thisWeek)
+  // Last week up to the same weekday, and the four whole weeks before this one.
+  const lastSame = s && s.days.length >= weekDay + 8 ? sumOf(s.days.slice(-(weekDay + 8), -7)).total : null
+  const prev4 = s && s.days.length >= weekDay + 29 ? sumOf(s.days.slice(-(weekDay + 29), -(weekDay + 1))).total / 4 : null
+  const weekActive = thisWeek.filter(d => d.requests > 0).length
+  const weekPeak = thisWeek.reduce<DayRow | null>((a, d) => (!a || d.cost > a.cost ? d : a), null)
+  const md = (date: string) => date.slice(5).replace('-', '/')
+  const weekEnd = localDate(new Date(midnight(now) + (6 - weekDay) * DAY + DAY / 2))
 
   // A row of choice buttons; the chosen one is marked.
   const choices = <V,>(key: string, options: [V, string][], current: V, pick: (v: V) => void) => (
@@ -2128,6 +2149,68 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                       <Text mono>{m.model}{m.isPriced ? '' : ' *'}</Text>
                       <Text tabular>{m.requests ?? 0} 次 · {fmtTokens(m.tokens)} · <Text color={UI.good} bold>{fmtUsd(m.cost)}</Text></Text>
                     </Box>
+                  ))}
+                </Box>
+              )}
+            </Box>
+          )}
+
+          {shows('week') && (
+            <Box flexDirection="column" gap={1}>
+              {section('本周', thisWeek.length ? `${md(thisWeek[0]!.date)} – ${md(weekEnd)}（周一起）` : '')}
+              <Box
+                flexDirection="column"
+                gap={1}
+                paddingX={isRich ? 2 : 1}
+                paddingY={isRich ? 1 : 0}
+                borderStyle="round"
+                borderColor={UI.border}
+              >
+                <Box flexDirection="row" gap={3} flexWrap="wrap" alignItems="flex-end">
+                  <Box flexDirection="column">
+                    <Text size="caption" dimColor>本周总用量</Text>
+                    <Text size="title" weight="bold" color={T_FG} tabular>{fmtTokens(wk.totalT)}</Text>
+                  </Box>
+                  <Box flexDirection="column">
+                    <Text size="caption" dimColor>API 等值估算</Text>
+                    <Text size="title" weight="bold" color={UI.good} tabular>≈ {fmtUsd(wk.total)}</Text>
+                  </Box>
+                  {l7 && (
+                    <Box flexDirection="column">
+                      <Text size="caption" dimColor>每周额度（滚动窗口）</Text>
+                      <Text size="heading" weight="semibold" color={levelColor(l7.percentUsed)} tabular>
+                        已用 {Math.round(l7.percentUsed)}%{s.spend7d ? ` · ≈ ${fmtUsd(s.spend7d.cost)}` : ''}
+                      </Text>
+                    </Box>
+                  )}
+                  <Box flexDirection="column">
+                    {compare('比上周同期', lastSame, wk.total)}
+                    {compare('比前 4 周周均', prev4, wk.total)}
+                  </Box>
+                </Box>
+                <Text size="footnote" dimColor tabular>
+                  {wk.requests.toLocaleString()} 次请求 · 活跃 {weekActive} / {weekDay + 1} 天 · 日均 ≈ {fmtUsd(wk.total / Math.max(1, weekActive))}
+                  {weekPeak && weekPeak.cost > 0 ? ` · 最多 周${WEEK[new Date(`${weekPeak.date}T12:00:00`).getDay()]}（${fmtUsd(weekPeak.cost)}）` : ''}
+                  {weekDay < 6 && wk.total > 0 ? ` · 照这个速度整周 ≈ ${fmtUsd((wk.total / (weekDay + 1)) * 7)}` : ''}
+                </Text>
+              </Box>
+              <Box flexDirection="row" gap={1} flexWrap="wrap">
+                {KINDS.map(k => tile(k, { tokens: wk.tokens, cost: wk.cost } as Stats))}
+              </Box>
+              <Box marginTop={1}>
+                <Text weight="semibold" color={T_FG}>每天 · 本周</Text>
+              </Box>
+              {Svg ? (
+                (() => {
+                  const src = fitChart(chartW, W => trendSvg(thisWeek, W, date => `周${WEEK[new Date(`${date}T12:00:00`).getDay()]} ${md(date)}`))
+                  return <Svg source={src} width={chartW} height={drawnH()} alt="本周每天的用量" isInteractive />
+                })()
+              ) : (
+                <Box flexDirection="column">
+                  {thisWeek.map(d => (
+                    <Text key={`wd-${d.date}`} tabular>
+                      周{WEEK[new Date(`${d.date}T12:00:00`).getDay()]} {md(d.date)}  {fmtTokens(d.tokens)} · <Text color={UI.good}>{fmtUsd(d.cost)}</Text>
+                    </Text>
                   ))}
                 </Box>
               )}

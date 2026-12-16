@@ -304,3 +304,14 @@ for (const mode of ['day', 'week', 'total']) {
     VALUES.settings = prev
   })
 }
+
+test('the pane sums this calendar week', async ($, on) => {
+  seed(on)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /^本周$/ }))?.text).toBe('本周')
+    expect((await ui.find({ type: 'Text', text: /^本周总用量$/ }))?.text).toBe('本周总用量')
+    expect((await ui.find({ type: 'Text', text: /^每天 · 本周$/ }))?.text).toBe('每天 · 本周')
+    await ui.unmount()
+  }
+})
