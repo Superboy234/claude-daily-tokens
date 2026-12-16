@@ -29,6 +29,15 @@ export type HeatCell = {
   requests: number
 }
 
+/** The part of a total that subagents used; the main conversations used the rest. */
+export type Share = {
+  tokens: number
+  cost: number
+  requests: number
+  /** Subagent transcripts that made a request (0 where not counted). */
+  agents: number
+}
+
 export type DayRow = {
   date: string
   tokens: number
@@ -36,6 +45,7 @@ export type DayRow = {
   requests: number
   t: TokenCounts
   c: CostParts
+  sub: Share
 }
 
 export type ProjectRow = {
@@ -71,6 +81,7 @@ export type RangeAgg = {
   activeDays: number
   models: ModelRow[]
   projects: ProjectRow[]
+  sub: Share
 }
 
 export type LifeDay = {
@@ -146,6 +157,8 @@ export type Stats = {
   lastCall: LastCall | null
   sessions: number
   requests: number
+  /** Today's subagent part. */
+  sub: Share
   life: Life
   spend5h: WindowSpend | null
   spend7d: WindowSpend | null

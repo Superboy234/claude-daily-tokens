@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Call, CostParts, DayRow, HeatCell, LastCall, Life, LifeDay, LimitRow, Live, ModelRow, Settings, Stats, TokenCounts, WindowSpend } from '../types'
+import type { Call, CostParts, DayRow, HeatCell, LastCall, Life, LifeDay, LimitRow, Live, ModelRow, Settings, Share, Stats, TokenCounts, WindowSpend } from '../types'
 
 // Claude usage at a glance: the account's 5-hour and weekly limits (as Claude
 // Code reports them), the context window, and token usage across every local
@@ -20,7 +20,7 @@ const DAY = 24 * HOUR
 const SPAN: Record<string, number> = { five_hour: 5 * HOUR, seven_day: 7 * DAY }
 const LIMIT_NAME: Record<string, string> = { five_hour: '5 小时额度', seven_day: '每周额度', spend_limit: '消费额度' }
 
-const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-6' })
+const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-7' })
 const live = atom({ plugin: 'daily-tokens', key: 'live' } as const, null, { shape: 'live-1' })
 const call = atom({ plugin: 'daily-tokens', key: 'call' } as const, null, { shape: 'call-1' })
 const collapsed = atom({ plugin: 'daily-tokens', key: 'collapsed' } as const, false)
@@ -86,6 +86,7 @@ type Bucket = {
   models: Map<string, ModelRow>
   files: Set<string>
   projects: Map<string, ProjectAgg>
+  sub: { tokens: number; cost: number; requests: number }
 }
 
 const HORIZON_DAYS = 90 // the longest range; the heat map uses the last 7
@@ -181,7 +182,7 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   const k = Math.floor(at / BUCKET) * BUCKET
   let b = state.buckets.get(k)
   if (!b) {
-    b = { t: zeroT(), c: zeroT(), requests: 0, models: new Map(), files: new Set(), projects: new Map() }
+    b = { t: zeroT(), c: zeroT(), requests: 0, models: new Map(), files: new Set(), projects: new Map(), sub: { tokens: 0, cost: 0, requests: 0 } }
     state.buckets.set(k, b)
   }
   b.t.input += input
@@ -194,6 +195,11 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   b.c.output += c.output
   b.requests += 1
   b.files.add(file)
+  if (file.includes('/subagents/')) {
+    b.sub.tokens += tokens
+    b.sub.cost += cost
+    b.sub.requests += 1
+  }
   const m = b.models.get(model) ?? { model, tokens: 0, cost: 0, isPriced, requests: 0, output: 0, cacheRead: 0 }
   m.tokens += tokens
   m.cost += cost
@@ -379,6 +385,16 @@ function addModels(into: Map<string, ModelRow>, b: Bucket) {
   }
 }
 
+function zeroShare(): Share {
+  return { tokens: 0, cost: 0, requests: 0, agents: 0 }
+}
+
+function addShare(to: Share, from: { tokens: number; cost: number; requests: number }) {
+  to.tokens += from.tokens
+  to.cost += from.cost
+  to.requests += from.requests
+}
+
 function snapshot(lv: Live | null, error: string | null): Stats {
   const now = Date.now()
   const today0 = midnight(now)
@@ -386,13 +402,14 @@ function snapshot(lv: Live | null, error: string | null): Stats {
   const cost = zeroT()
   const models = new Map<string, ModelRow>()
   type ProjAcc = { tokens: number; cost: number; todayCost: number; requests: number; files: Set<string> }
-  const ranges = RANGES.map(n => ({ n, tokens: 0, cost: 0, requests: 0, models: new Map<string, ModelRow>(), projects: new Map<string, ProjAcc>() }))
+  const ranges = RANGES.map(n => ({ n, tokens: 0, cost: 0, requests: 0, models: new Map<string, ModelRow>(), projects: new Map<string, ProjAcc>(), sub: zeroShare(), agents: new Set<string>() }))
   const files = new Set<string>()
   let requests = 0
+  const sub = zeroShare()
 
   const days: DayRow[] = []
   for (let i = HORIZON_DAYS - 1; i >= 0; i--) {
-    days.push({ date: localDate(new Date(midnight(now - i * DAY))), tokens: 0, cost: 0, requests: 0, t: zeroT(), c: zeroT() })
+    days.push({ date: localDate(new Date(midnight(now - i * DAY))), tokens: 0, cost: 0, requests: 0, t: zeroT(), c: zeroT(), sub: zeroShare() })
   }
   const dayIndex = new Map(days.map((d, i) => [d.date, i]))
   const heatDays = days.slice(-7).map(d => d.date)
@@ -408,6 +425,7 @@ function snapshot(lv: Live | null, error: string | null): Stats {
       d.tokens += bt
       d.cost += bc
       d.requests += b.requests
+      addShare(d.sub, b.sub)
       for (const kind of KINDS) {
         d.t[kind] += b.t[kind]
         d.c[kind] += b.c[kind]
@@ -426,6 +444,8 @@ function snapshot(lv: Live | null, error: string | null): Stats {
       r.tokens += bt
       r.cost += bc
       r.requests += b.requests
+      addShare(r.sub, b.sub)
+      for (const f of b.files) if (f.includes('/subagents/')) r.agents.add(f)
       addModels(r.models, b)
       for (const [name, pa] of b.projects) {
         const p = r.projects.get(name) ?? { tokens: 0, cost: 0, todayCost: 0, requests: 0, files: new Set<string>() }
@@ -443,6 +463,7 @@ function snapshot(lv: Live | null, error: string | null): Stats {
       cost[kind] += b.c[kind]
     }
     requests += b.requests
+    addShare(sub, b.sub)
     for (const f of b.files) files.add(f)
     addModels(models, b)
   }
@@ -467,6 +488,7 @@ function snapshot(lv: Live | null, error: string | null): Stats {
         .map(([name, p]) => ({ name, tokens: p.tokens, cost: p.cost, todayCost: p.todayCost, requests: p.requests, sessions: p.files.size }))
         .sort((x, y) => y.cost - x.cost)
         .slice(0, 30),
+      sub: { ...r.sub, agents: r.agents.size },
     })),
     heatDays,
     heat,
@@ -475,8 +497,9 @@ function snapshot(lv: Live | null, error: string | null): Stats {
     sessionCalls: state.sessionCalls,
     sessionHit: hitOf(state.sessionT),
     lastCall: state.lastCall,
-    sessions: files.size,
+    sessions: [...files].filter(f => !f.includes('/subagents/')).length,
     requests,
+    sub: { ...sub, agents: [...files].filter(f => f.includes('/subagents/')).length },
     life: lifeOf(now),
     spend5h: spendSince(windowStart(l5, 'five_hour', now)),
     spend7d: spendSince(windowStart(l7, 'seven_day', now)),
@@ -1484,6 +1507,29 @@ function rankCharts(rows: RankRow[], width: number, color: string): { src: strin
   return out
 }
 
+// Main conversations against subagents, as two ranking rows.
+function sourceRows(total: { tokens: number; cost: number; requests: number }, sub: Share, agents?: number): RankRow[] {
+  const main = { tokens: total.tokens - sub.tokens, cost: total.cost - sub.cost, requests: total.requests - sub.requests }
+  const share = (c: number) => (total.cost > 0 ? `${Math.round((c / total.cost) * 100)}%` : '—')
+  const row = (name: string, p: { tokens: number; cost: number; requests: number }, extra: Tip['rows']): RankRow => ({
+    name,
+    cost: p.cost,
+    tokens: p.tokens,
+    tip: [
+      { label: 'API 等值', value: `≈ ${fmtUsd(p.cost)}` },
+      { label: '占比', value: share(p.cost) },
+      { label: 'Tokens', value: fmtTokens(p.tokens) },
+      { label: '请求', value: `${p.requests} 次` },
+      { label: '每次请求', value: p.requests ? `≈ ${fmtUsd(p.cost / p.requests)}` : '—' },
+      ...extra,
+    ],
+  })
+  return [
+    row('主对话', main, []),
+    row('子代理', sub, agents ? [{ label: '子代理', value: `${agents} 个` }] : []),
+  ]
+}
+
 // A ranked list: name, share bar, two figures; every row has a tooltip.
 type RankRow = { name: string; mark?: string; cost: number; tokens: number; tip: Tip['rows']; note?: string }
 
@@ -1895,11 +1941,13 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
   const sumOf = (rows: DayRow[]) => {
     const t = zeroT(), c = zeroT()
     let requests = 0
+    const sub = zeroShare()
     for (const d of rows) {
       for (const k of KINDS) { t[k] += d.t[k]; c[k] += d.c[k] }
       requests += d.requests
+      if (d.sub) addShare(sub, d.sub)
     }
-    return { tokens: t, cost: c, requests, total: totalOf(c), totalT: totalOf(t) }
+    return { tokens: t, cost: c, requests, sub, total: totalOf(c), totalT: totalOf(t) }
   }
   const wk = sumOf(thisWeek)
   // Last week up to the same weekday, and the four whole weeks before this one.
@@ -1908,6 +1956,30 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
   const weekActive = thisWeek.filter(d => d.requests > 0).length
   const weekPeak = thisWeek.reduce<DayRow | null>((a, d) => (!a || d.cost > a.cost ? d : a), null)
   const md = (date: string) => date.slice(5).replace('-', '/')
+  // Main conversations against subagents, for today, this week or a range.
+  const sourceBlock = (id: string, title: string, total: { tokens: number; cost: number; requests: number }, sub: Share, agents?: number) => {
+    if (total.requests === 0) return null
+    const rows = sourceRows(total, sub, agents)
+    return (
+      <Box flexDirection="column">
+        <Box marginTop={1}>
+          <Text weight="semibold" color={T_FG}>{title}</Text>
+        </Box>
+        {Svg ? (
+          rankCharts(rows, chartW, UI.violet).map((c, i) => (
+            <Svg key={`${id}-${i}`} source={c.src} width={chartW} height={c.h} alt={`${title}：主对话和子代理的用量`} isInteractive />
+          ))
+        ) : (
+          rows.map(r => (
+            <Box key={`${id}-${r.name}`} flexDirection="row" justifyContent="space-between">
+              <Text>{r.name}</Text>
+              <Text tabular>{fmtTokens(r.tokens)} · <Text color={UI.good} bold>{fmtUsd(r.cost)}</Text>{total.cost > 0 ? ` · ${Math.round((r.cost / total.cost) * 100)}%` : ''}</Text>
+            </Box>
+          ))
+        )}
+      </Box>
+    )
+  }
   const weekEnd = localDate(new Date(midnight(now) + (6 - weekDay) * DAY + DAY / 2))
 
   // A row of choice buttons; the chosen one is marked.
@@ -2088,7 +2160,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                   </Box>
                 </Box>
                 <Text size="footnote" dimColor tabular>
-                  {s.requests} 次请求 · {s.sessions} 个会话记录（含子代理） · 缓存命中率{' '}
+                  {s.requests} 次请求 · {s.sessions} 个会话{s.sub?.agents ? ` · ${s.sub.agents} 个子代理` : ''} · 缓存命中率{' '}
                   {Math.round((s.tokens.cacheRead / Math.max(1, s.tokens.input + s.tokens.cacheWrite + s.tokens.cacheRead)) * 100)}%
                   {s.requests > 0 ? ` · 每次请求 ≈ ${fmtUsd(todayCost / s.requests)}` : ''}
                   {todayTokens > 0 ? ` · 输出占 ${((s.tokens.output / todayTokens) * 100).toFixed(1)}%` : ''}
@@ -2152,6 +2224,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                   ))}
                 </Box>
               )}
+              {s.sub && sourceBlock('src-today', '主对话 / 子代理 · 今天', { tokens: todayTokens, cost: todayCost, requests: s.requests }, s.sub, s.sub.agents)}
             </Box>
           )}
 
@@ -2214,6 +2287,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                   ))}
                 </Box>
               )}
+              {sourceBlock('src-week', '主对话 / 子代理 · 本周', { tokens: wk.totalT, cost: wk.total, requests: wk.requests }, wk.sub)}
             </Box>
           )}
 
@@ -2407,6 +2481,8 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
               ))}
             </Box>
           )}
+
+          {shows('rank') && rg?.sub && sourceBlock('src-range', `主对话 / 子代理 · ${rangeName(rangeDays)}`, rg, rg.sub, rg.sub.agents)}
 
           {shows('rank') && section(`模型 · ${rangeName(rangeDays)}`)}
           {!shows('rank') ? null : models.length === 0 ? (

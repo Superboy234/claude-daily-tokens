@@ -3,7 +3,7 @@ import { expect, test } from 'claude-code/testing'
 const T = { input: 100, cacheWrite: 2000, cacheRead: 30000, output: 400 }
 const Cst = { input: 0.01, cacheWrite: 0.02, cacheRead: 0.03, output: 0.04 }
 const day = (i: number) => new Date(Date.UTC(2026, 8, 10 + i)).toISOString().slice(0, 10)
-const days = Array.from({ length: 90 }, (_, i) => ({ date: day(i), tokens: i * 1e6, cost: i, requests: i * 3, t: T, c: Cst }))
+const days = Array.from({ length: 90 }, (_, i) => ({ date: day(i), tokens: i * 1e6, cost: i, requests: i * 3, t: T, c: Cst, sub: { tokens: i * 4e5, cost: i * 0.4, requests: i, agents: 0 } }))
 const heat = Array.from({ length: 7 }, (_, d) => Array.from({ length: 24 }, (_, h) => ({ tokens: (d + 1) * h * 1000, cost: h * 0.01, requests: h })))
 const S = {
   date: '2026-12-06',
@@ -28,6 +28,7 @@ const S = {
       { name: 'claude-daily-tokens', tokens: 5e6, cost: 4, todayCost: 0.5, requests: 80, sessions: 3 },
       { name: 'other', tokens: 1e6, cost: 1, todayCost: 0, requests: 9, sessions: 1 },
     ],
+    sub: { tokens: n * 4e5, cost: n * 0.4, requests: n * 4, agents: n },
   })),
   days,
   heatDays: days.slice(-7).map(d => d.date),
@@ -41,6 +42,7 @@ const S = {
   spend7d: { start: 0, tokens: 5e7, cost: 27, requests: 100 },
   sessions: 3,
   requests: 42,
+  sub: { tokens: 300000, cost: 0.3, requests: 20, agents: 5 },
   error: null,
   life: {
     tokens: 16440000000, cost: 9876.5, requests: 54321, activeDays: 80, firstDate: '2026-09-27',
@@ -75,7 +77,7 @@ const SET = (o: Record<string, unknown> = {}) => ({
   },
 })
 const VALUES: Record<string, unknown> = {
-  stats: { shape: 'stats-6', value: S },
+  stats: { shape: 'stats-7', value: S },
   live: { shape: 'live-1', value: L },
   call: { shape: 'call-1', value: C },
   collapsed: false,
@@ -312,6 +314,19 @@ test('the pane sums this calendar week', async ($, on) => {
     expect((await ui.find({ type: 'Text', text: /^本周$/ }))?.text).toBe('本周')
     expect((await ui.find({ type: 'Text', text: /^本周总用量$/ }))?.text).toBe('本周总用量')
     expect((await ui.find({ type: 'Text', text: /^每天 · 本周$/ }))?.text).toBe('每天 · 本周')
+    await ui.unmount()
+  }
+})
+
+test('the pane splits main conversations from subagents', async ($, on) => {
+  seed(on)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    for (const title of ['主对话 / 子代理 · 今天', '主对话 / 子代理 · 本周']) {
+      expect((await ui.find({ type: 'Text', text: title }))?.text).toBe(title)
+    }
+    expect((await ui.find({ type: 'Text', text: /^主对话 \/ 子代理 · \d+ 天$|^主对话 \/ 子代理 · / }))).toBeTruthy()
+    if (surface === 'terminal') expect((await ui.find({ type: 'Text', text: /^子代理$/ }))?.text).toBe('子代理')
     await ui.unmount()
   }
 })
