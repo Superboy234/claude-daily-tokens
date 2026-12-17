@@ -72,6 +72,14 @@ export type LastCall = {
   outputTokens: number
 }
 
+/** Usage from one client (desktop app, CLI, IDE, SDK), from each entry's `entrypoint`. */
+export type ClientRow = {
+  name: string
+  tokens: number
+  cost: number
+  requests: number
+}
+
 /** Totals for the last `days` days, today included. */
 export type RangeAgg = {
   days: number
@@ -82,6 +90,7 @@ export type RangeAgg = {
   models: ModelRow[]
   projects: ProjectRow[]
   sub: Share
+  clients: ClientRow[]
 }
 
 export type LifeDay = {
@@ -133,6 +142,14 @@ export type Settings = {
   settingsOpen: boolean
   /** What the lifetime grid colours: each day, each week's total, or the running total. */
   lifeMode: 'day' | 'week' | 'total'
+  /** Percent-used thresholds of a limit window that raise a reminder (from ALERT_STEPS); empty for none. */
+  alerts: number[]
+  /** Also send a reminder as a native notification, not only a toast. */
+  notify: boolean
+  /** Extra places the usage shows: statusline (terminal), beside (next to the prompt), menu (desktop right-click), pin (a pinned status line). */
+  extras: string[]
+  /** What the call list shows: every call, slow first tokens, or low cache hits. */
+  callFilter: 'all' | 'slow' | 'lowcache'
 }
 
 export type Stats = {
@@ -171,12 +188,26 @@ export type LimitRow = {
   resetsAt: string | null
 }
 
+/** One row of the context window's breakdown, as /context lists it. */
+export type CtxPart = {
+  name: string
+  tokens: number
+  kind: string
+}
+
 export type Live = {
   updatedAt: number
   limits: LimitRow[]
   contextTokens: number | null
   contextWindow: number
   contextPercent: number | null
+  /** The window by category (an estimate); null until a breakdown was read. */
+  ctxParts: CtxPart[] | null
+  /** The window the breakdown measured against (may be the compaction window). */
+  ctxMax: number | null
+  /** The main conversation's prompt cache: warm, and when it expires. */
+  cacheWarm: boolean | null
+  cacheExpiresAt: number | null
 }
 
 export type Call = {
@@ -190,6 +221,10 @@ export type Call = {
   stepHit: number | null
   turnMs: number | null
   turns: number
+  /** From sending the request to the first streamed piece; null when none came. */
+  ttftMs: number | null
+  /** The call at API list prices. */
+  cost: number
 }
 
 declare module 'claude-code' {
@@ -198,6 +233,8 @@ declare module 'claude-code' {
       stats: Shaped<Stats | null>
       live: Shaped<Live | null>
       call: Shaped<Call | null>
+      /** This session's main-loop calls, newest last (at most CALL_LOG). */
+      calls: Shaped<Call[]>
       collapsed: boolean
       settings: Shaped<Settings>
     }

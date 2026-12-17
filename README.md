@@ -8,6 +8,23 @@ A Claude Code mod that shows your usage at a glance, right above the prompt:
 
 The band above the prompt has a card plus a one-line status strip (**收起** collapses it to the strip). **详情** (or `/tokens`) opens a side pane with limit gauges, today's totals (compared with yesterday and the past week, by hour, by model, and main conversations against subagents), this calendar week from Monday (compared with last week to the same day and the 4 weeks before, with a per-day chart), cost estimates for today / 1 week / 1 month / 3 months, a subscription value estimate (pick Pro / Max / Ultra there to see usage at API prices as a multiple of the plan's price; Ultra has no 5-hour limit, so its 5h gauge and value tile are hidden), lifetime usage (total tokens, the busiest day, the longest task, the longest and current streaks, and an activity grid of up to 53 weeks (as many as fit the width) by day, week or running total; it counts only the transcripts still on this machine), a heat map (7 days by hour, or 3 months by day), and, for the chosen range, a daily cost trend stacked by token kind plus rankings by project, by source (main conversations or subagents) and by model. Hover any cell, bar or row for details. The pane's 设置 section sets whether the pane opens when a session starts (off by default), whether the card above the prompt shows, which items the strip shows, which pane sections show, the default range, the heat map's measure and which period the strip's cost covers (today, 1 week, 1 month or 3 months); settings are shared by all sessions. On a narrow window the strip drops its minor items (cache, speed, countdowns) before the cost. The pane's 全屏 button opens it over the whole window and 小窗 as a small widget. `/tokens-card` (or `/tokens card`, or the pane's 放进对话 button) places a live usage card in the conversation itself. The UI text is in Chinese.
 
+**Calls and context.** The pane's 调用明细 section lists this session's model calls: time to first token, output speed, duration, new vs cached input, cache hit and cost per call, with a chart of speed and first-token time and filters for slow first tokens (over 8 s) and low cache hits (under 50%). 上下文组成 breaks the context window down by category, as `/context` does (a local estimate, no request), and says how long the prompt cache stays warm. The rankings also split usage by client (desktop app, CLI, VS Code / JetBrains, SDK), read from each transcript entry's `entrypoint`.
+
+**Reminders.** When a 5-hour or weekly window passes one of the thresholds picked in 设置 (80% and 95% by default), a toast says so once per window, across all sessions; turn on 系统通知 to also get a native notification. A context window over 90% gets a toast too.
+
+**Text queries and export.** `/tokens quota`, `today`, `week`, `month`, `projects`, `clients` and `calls` answer as text, computed locally: no model request reads them and they use no quota. `/tokens report` (or the pane's 复制报告) copies a Markdown report and saves it to `~/Downloads`; `/tokens csv` (导出 CSV) saves the last 90 days, one row a day. `/tokens help` lists them all.
+
+**Where it shows.** Besides the band and the pane, 设置 › 其他显示位置 turns on:
+
+| | Terminal (CLI) | Desktop app | VS Code / JetBrains |
+|---|---|---|---|
+| Band above the prompt | text card | drawn card | text card |
+| Pane, full screen, widget | yes | yes | yes |
+| CLI 状态栏: a 24-bit coloured line under your own status line | yes | | |
+| 输入框旁胶囊: a small 5h / 7d / context meter right of the prompt | fullscreen layout | Code tab | |
+| 右键菜单: place a card, copy the report, open the pane | | yes | |
+| 固定状态行: a pinned one-line summary (off by default) | yes | yes | yes |
+
 Limits appear only on a Claude subscription, after the first reply in a session.
 
 ## Install

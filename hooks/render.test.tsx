@@ -29,6 +29,10 @@ const S = {
       { name: 'other', tokens: 1e6, cost: 1, todayCost: 0, requests: 9, sessions: 1 },
     ],
     sub: { tokens: n * 4e5, cost: n * 0.4, requests: n * 4, agents: n },
+    clients: [
+      { name: '桌面 App', tokens: n * 8e5, cost: n * 0.7, requests: n * 8 },
+      { name: 'CLI', tokens: n * 2e5, cost: n * 0.2, requests: n * 2 },
+    ],
   })),
   days,
   heatDays: days.slice(-7).map(d => d.date),
@@ -64,22 +68,37 @@ const L = {
   contextTokens: 297511,
   contextWindow: 512000,
   contextPercent: 58,
+  ctxParts: [
+    { name: 'System prompt', tokens: 9000, kind: 'system' },
+    { name: 'Messages', tokens: 280000, kind: 'messages' },
+    { name: 'Free space', tokens: 200000, kind: 'free' },
+  ],
+  ctxMax: 512000,
+  cacheWarm: true,
+  cacheExpiresAt: Date.now() + 200_000,
 }
 const C = {
   at: 0, model: 'claude-opus-5-5', durationMs: 8160, outputTokens: 1849, tokensPerSecond: 226.6,
-  newTokens: 2665, cachedTokens: 294846, stepHit: 99.1, turnMs: 8160, turns: 118,
+  newTokens: 2665, cachedTokens: 294846, stepHit: 99.1, turnMs: 8160, turns: 118, ttftMs: 1450, cost: 0.21,
 }
+const CALLS = [
+  C,
+  { ...C, at: 1000, ttftMs: 12000, tokensPerSecond: 80, stepHit: 99 },
+  { ...C, at: 2000, ttftMs: 900, stepHit: 12, cost: 1.4 },
+]
 const SET = (o: Record<string, unknown> = {}) => ({
-  shape: 'settings-5',
+  shape: 'settings-6',
   value: {
     openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
-    heatGrain: 'hour', stripItems: ['tps', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], settingsOpen: true, lifeMode: 'day', ...o,
+    heatGrain: 'hour', stripItems: ['tps', 'ttft', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], settingsOpen: true, lifeMode: 'day',
+    alerts: [80, 95], notify: false, extras: ['statusline', 'beside', 'menu'], callFilter: 'all', ...o,
   },
 })
 const VALUES: Record<string, unknown> = {
-  stats: { shape: 'stats-7', value: S },
-  live: { shape: 'live-1', value: L },
-  call: { shape: 'call-1', value: C },
+  stats: { shape: 'stats-8', value: S },
+  live: { shape: 'live-2', value: L },
+  call: { shape: 'call-2', value: C },
+  calls: { shape: 'calls-1', value: CALLS },
   collapsed: false,
   settings: SET(),
 }
@@ -329,4 +348,89 @@ test('the pane splits main conversations from subagents', async ($, on) => {
     if (surface === 'terminal') expect((await ui.find({ type: 'Text', text: /^子代理$/ }))?.text).toBe('子代理')
     await ui.unmount()
   }
+})
+
+test('the pane lists this session\'s calls and the context breakdown', async ($, on) => {
+  seed(on)
+  for (const surface of ['terminal', 'desktop', 'vscode'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: '调用明细 · 本会话' }))?.text).toBe('调用明细 · 本会话')
+    expect((await ui.find({ type: 'Text', text: '上下文组成' }))?.text).toBe('上下文组成')
+    expect((await ui.find({ type: 'Text', text: /12\.0s/ }))?.text).toContain('12.0s')
+    expect((await ui.find({ type: 'Text', text: /Messages/ }))?.text).toContain('Messages')
+    expect((await ui.find({ type: 'Text', text: '客户端 · 近 1 月' }))?.text).toBe('客户端 · 近 1 月')
+    await ui.unmount()
+  }
+})
+
+test('the call filter keeps only slow first tokens', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET({ callFilter: 'slow' })
+  seed(on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /12\.0s/ }))?.text).toContain('12.0s')
+  expect(await ui.find({ type: 'Text', text: /^\d\d:\d\d .* 900ms/ })).toBeFalsy()
+  await ui.unmount()
+  VALUES.settings = prev
+})
+
+test('/tokens quota answers as text the model does not read', async ($, on) => {
+  seed(on)
+  const r = await ($ as any).command.run({ command: 'tokens', args: 'quota' })
+  expect(JSON.stringify(r)).toContain('5 小时额度')
+  expect(JSON.stringify(r)).toContain('isTextDisplayOnly')
+  const h = await ($ as any).command.run({ command: 'tokens', args: 'help' })
+  expect(JSON.stringify(h)).toContain('/tokens report')
+  const c = await ($ as any).command.run({ command: 'tokens', args: 'calls' })
+  expect(JSON.stringify(c)).toContain('3 次调用')
+  const k = await ($ as any).command.run({ command: 'tokens', args: 'clients' })
+  expect(JSON.stringify(k)).toContain('桌面 App')
+})
+
+test('the CLI status line gets a coloured usage line', async ($, on) => {
+  seed(on)
+  // The engine draws the line the mod passes on; catch it beneath the mod.
+  let text = ''
+  on('ui.render', { component: 'StatusLine' }, ($: any, e: any) => {
+    text = e.props.text
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'StatusLine', props: { text: 'mine', isManaged: false, isTurnRunning: false, maxRows: 3 }, surface: 'terminal' } as any)
+  expect(text.split('\n')[0]).toBe('mine')
+  expect(text).toContain('99%')
+  expect(text).toContain('38;2;')
+  await ui.unmount()
+})
+
+test('the status line is left alone when that extra is off', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET({ extras: [] })
+  seed(on)
+  const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'StatusLine', props: { text: 'mine', isManaged: false, isTurnRunning: false, maxRows: 3 }, surface: 'terminal' } as any)
+  expect(await ui.find({ type: 'Text', text: /5h/ })).toBeFalsy()
+  await ui.unmount()
+  VALUES.settings = prev
+})
+
+test('a capsule beside the prompt shows the limits, narrower when room is short', async ($, on) => {
+  seed(on)
+  for (const [cols, want] of [[40, /C /], [8, /^7d|^5h/]] as const) {
+    const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'BesidePrompt', props: { maxColumns: cols, floatRows: 0, floatColumns: 0 }, surface: 'desktop' } as any)
+    expect(await ui.find({ type: 'Text', text: /99%/ })).toBeTruthy()
+    if (cols === 40) expect(await ui.find({ type: 'Text', text: want })).toBeTruthy()
+    await ui.unmount()
+  }
+})
+
+test('the desktop right-click menu offers the card, the report and the pane', async ($, on) => {
+  seed(on)
+  let opened = ''
+  on('ui.open', (_: unknown, e: any) => ((opened = e.id), { value: { isPlaced: true } }))
+  const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'ContextMenu', props: {}, surface: 'desktop' } as any)
+  expect((await ui.find({ key: 'm-report' }))?.text).toContain('复制用量报告')
+  expect((await ui.find({ type: 'Text', text: /5h 99%/ }))?.text).toContain('今日')
+  await ui.press({ key: 'm-open' })
+  expect(opened).toBe('daily-tokens')
+  await ui.unmount()
 })
