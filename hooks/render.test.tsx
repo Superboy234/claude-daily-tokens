@@ -434,3 +434,62 @@ test('the desktop right-click menu offers the card, the report and the pane', as
   expect(opened).toBe('daily-tokens')
   await ui.unmount()
 })
+
+test('a new session starts from the scan cache and saves a new one', async ($, on) => {
+  seed(on)
+  const root = 'C:/u/.claude'
+  const mine = `${root}/projects/p/s1.jsonl`
+  const other = `${root}/projects/p/old.jsonl`
+  const k = Math.floor(Date.now() / 600000) * 600000
+  const CACHE_V = 'scan-1|8/40/0.2,10/50/0.25,10/50/1,4/20/0.2,5/25/0.5,15/75/1.5,2/10/0.1,2/10/0.2,3/15/0.3,0.1/0.5/0.01,1/5/0.1,0.8/4/0.08|4/20/0.2'
+  const cache = {
+    v: CACHE_V, at: 0, files: [other], offsets: [[0, 500]], seen: ['abc'],
+    buckets: [[k, [1000, 0, 0, 0], [0.004, 0, 0, 0], 1, [['claude-opus-5-5', 1000, 0.004, 1, 1, 0, 0]], [0], [['p', 1000, 0.004, 1, [0]]], [0, 0, 0], [['CLI', 1000, 0.004, 1]]]],
+    life: [], tasks: [], longest: null, subListed: [],
+  }
+  const reply = JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), requestId: 'r1', cwd: 'C:/w/p', entrypoint: 'cli',
+    message: { id: 'msg_1', model: 'claude-opus-5-5', usage: { input_tokens: 2000, output_tokens: 0 } } }) + '\n'
+  // The engine hands paths on in the platform's form.
+  const norm = (p: string) => String(p).replace(/\\/g, '/')
+  const writes: Record<string, string> = {}
+  let renamed = ''
+  let reads = 0
+  on('session.info', () => ({ value: { transcriptPath: mine } }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 0 } } }))
+  on('state.set', () => ({ value: { isSet: true, version: 2 } }))
+  on('store.get', () => ({ value: undefined }))
+  on('fs.read', (_: unknown, e: any) => {
+    const path = norm(e.path)
+    if (path.endsWith('manifest.json')) return { value: JSON.stringify({ v: CACHE_V, gen: 'g1', parts: 1 }) }
+    if (path.endsWith('g1-0.json')) return { value: JSON.stringify(cache) }
+    if (path === mine) { reads += 1; return { value: reply } }
+    throw new Error(`unexpected read ${path}`)
+  })
+  on('fs.list', ((_: unknown, e: any) => {
+    const path = norm(e.path)
+    if (path === `${root}/projects`) return { value: [{ name: 'p', kind: 'dir', size: 0, mtimeMs: 0 }] }
+    if (path === `${root}/projects/p`) return { value: [
+      { name: 's1.jsonl', kind: 'file', size: reply.length, mtimeMs: Date.now() },
+      { name: 'old.jsonl', kind: 'file', size: 500, mtimeMs: 0 },
+    ] }
+    return { value: [] }
+  }) as any)
+  on('fs.write', (_: unknown, e: any) => ((writes[norm(e.path)] = e.data ?? e.text), { value: undefined }))
+  on('fs.rename', (_: unknown, e: any) => ((renamed = norm(e.to)), { value: undefined }))
+  on('fs.remove', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.place', () => ({ value: { isPlaced: true, requestId: 'r' } }))
+  // Placing a card refreshes; wait for the scan to settle.
+  await ($ as any).command.run({ command: 'tokens-card', args: '' })
+  for (let i = 0; i < 40 && !renamed; i++) await new Promise(res => (globalThis as any).setTimeout(res, 50))
+  // The cached file was not read again; this session's file was.
+  expect(reads).toBe(1)
+  expect(renamed).toBe(`${root}/daily-tokens-cache/manifest.json`)
+  const part = Object.entries(writes).find(([p]) => /daily-tokens-cache\/[a-z0-9]+-0\.json$/.test(p))?.[1] ?? ''
+  const saved = JSON.parse(part)
+  expect(saved.seen.length).toBe(2)
+  expect(saved.files).toContain(mine)
+  expect(saved.buckets[0][1][0]).toBe(3000)
+  const t = await ($ as any).command.run({ command: 'tokens', args: 'clients' })
+  expect(JSON.stringify(t)).toContain('CLI')
+})

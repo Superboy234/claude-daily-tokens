@@ -151,6 +151,9 @@ let state = {
   sessionCost: 0,
   sessionT: zeroT(),
   sessionCalls: 0,
+  // Replies counted in this session's totals (its own file and subagents),
+  // apart from `seen`: a cached scan has those replies seen already.
+  sessionSeen: new Set<string>(),
   lastCall: null as LastCall | null,
   // Every day on record (all transcripts, not just the horizon), by local date.
   life: new Map<string, HeatCell>(),
@@ -195,11 +198,7 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   // A copy of a reply in another session can carry all-zero usage: skip it
   // without marking the reply seen, so the real copy counts whichever is read first.
   if (!(u.input_tokens || u.cache_creation_input_tokens || u.cache_read_input_tokens || u.output_tokens)) return
-  const key = msg.id ? `${msg.id}:${e.requestId ?? ''}` : null
-  if (key) {
-    if (state.seen.has(key)) return
-    state.seen.add(key)
-  }
+  const key = msg.id ? seenKey(String(msg.id), String(e.requestId ?? '')) : null
 
   const input = u.input_tokens || 0
   const write = u.cache_creation_input_tokens || 0
@@ -208,6 +207,22 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   const { c, isPriced } = costOf(model, u)
   const tokens = input + write + readT + output
   const cost = c.input + c.cacheWrite + c.cacheRead + c.output
+  if (isThisSession && !(key && state.sessionSeen.has(key))) {
+    if (key) state.sessionSeen.add(key)
+    state.sessionTokens += tokens
+    state.sessionCost += cost
+    state.sessionT.input += input
+    state.sessionT.cacheWrite += write
+    state.sessionT.cacheRead += readT
+    state.sessionCalls += 1
+    if (!state.lastCall || at >= state.lastCall.at) {
+      state.lastCall = { at, model, newTokens: input + write, cachedTokens: readT, outputTokens: output }
+    }
+  }
+  if (key) {
+    if (state.seen.has(key)) return
+    state.seen.add(key)
+  }
   const date = localDate(new Date(at))
   const ld = state.life.get(date) ?? { tokens: 0, cost: 0, requests: 0 }
   ld.tokens += tokens
@@ -255,17 +270,6 @@ function addEntry(e: any, file: string, isThisSession: boolean, horizon: number)
   pa.requests += 1
   pa.files.add(file.replace(/\/subagents\/[^/]+$/, ''))
   b.projects.set(project, pa)
-  if (isThisSession) {
-    state.sessionTokens += tokens
-    state.sessionCost += cost
-    state.sessionT.input += input
-    state.sessionT.cacheWrite += write
-    state.sessionT.cacheRead += readT
-    state.sessionCalls += 1
-    if (!state.lastCall || at >= state.lastCall.at) {
-      state.lastCall = { at, model, newTokens: input + write, cachedTokens: readT, outputTokens: output }
-    }
-  }
 }
 
 // A task runs from a prompt to the last reply before the next prompt; a quiet
@@ -324,7 +328,7 @@ function scanText(text: string, end: number, file: string, isThisSession: boolea
     if (at === np && at !== nu && raw.includes('"tool_use_id"') && !raw.includes('"usage"')) continue
     // A reply is written as several lines with one id, and resumed sessions copy
     // replies: a line whose id was seen needs no parsing, only its time.
-    if (at === nu && skipSeen(raw, file)) continue
+    if (at === nu && !isThisSession && skipSeen(raw, file)) continue
     let e: any
     try { e = JSON.parse(raw) } catch { continue }
     if (e?.type === 'user') addPrompt(e, file)
@@ -342,6 +346,31 @@ async function bytesThroughLastNl($: EngineInterface, file: string, offset: numb
   return nl < 0 ? -1 : length - m + nl + 1
 }
 
+// The byte offset just past the next line end at or after `from`, or -1.
+async function nextLineStart($: EngineInterface, file: string, from: number, size: number): Promise<number> {
+  for (let at = from; at < size; at += CHUNK) {
+    const { base64 } = await $.fs.read(file, { as: 'bytes', offset: at, length: Math.min(CHUNK, size - at) })
+    const nl = ((Uint8Array as any).fromBase64(base64) as Uint8Array).indexOf(0x0a)
+    if (nl >= 0) return at + nl + 1
+  }
+  return -1
+}
+
+// A reply's dedupe key, hashed (53 bits, base 36) to keep `seen` and the
+// cache small: tens of thousands of replies take a few hundred KB.
+function seenKey(id: string, req: string): string {
+  const str = `${id}:${req}`
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 2654435761)
+    h2 = Math.imul(h2 ^ ch, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36)
+}
+
 const ID_RE = /"id":"(msg_[^"]+)"/
 const REQ_RE = /"requestId":"([^"]*)"/
 const TS_RE = /"timestamp":"([^"]+)"/
@@ -351,12 +380,14 @@ const CWD_RE = /"cwd":"((?:[^"\\]|\\.)*)"/
 function skipSeen(raw: string, file: string): boolean {
   const id = ID_RE.exec(raw)?.[1]
   if (!id) return false
-  if (!state.seen.has(`${id}:${REQ_RE.exec(raw)?.[1] ?? ''}`)) return false
+  if (!state.seen.has(seenKey(id, REQ_RE.exec(raw)?.[1] ?? ''))) return false
   if (!file.includes('/subagents/')) {
     const at = Date.parse(TS_RE.exec(raw)?.[1] ?? '')
     if (Number.isFinite(at)) {
-      const cwd = CWD_RE.exec(raw)?.[1]
-      extendTask(file, at, projectOf({ cwd: cwd ? JSON.parse(`"${cwd}"`) : undefined }, file))
+      const raw1 = CWD_RE.exec(raw)?.[1]
+      let cwd: string | undefined
+      try { cwd = raw1 ? JSON.parse(`"${raw1}"`) : undefined } catch {}
+      extendTask(file, at, projectOf({ cwd }, file))
     }
   }
   return true
@@ -371,7 +402,17 @@ async function scanFile($: EngineInterface, file: string, size: number, isThisSe
     const length = Math.min(CHUNK, size - offset)
     const text: string = await $.fs.read(file, { offset, length })
     const lastNl = text.lastIndexOf('\n')
-    if (lastNl < 0) break
+    if (lastNl < 0) {
+      // A line still being written at the end: read it next time. A whole
+      // range with no line end is one line over 4 MiB (a pasted image, a huge
+      // tool result), never a reply's usage line: skip past it, or every
+      // refresh would read this range again and never get further.
+      if (offset + length >= size) break
+      const after = await nextLineStart($, file, offset + length, size)
+      if (after < 0) break
+      offset = after
+      continue
+    }
     const tail = text.slice(lastNl + 1)
     const used = tail === '' ? length : !tail.includes('�') ? length - utf8Len(tail) : await bytesThroughLastNl($, file, offset, length, tail)
     if (used <= 0) break
@@ -392,6 +433,188 @@ async function listJsonl($: EngineInterface, dir: string, since: number): Promis
 function claudeDir(transcriptPath: string): string | null {
   const m = transcriptPath.replace(/\\/g, '/').match(/^(.*)\/projects\/[^/]+\/[^/]+$/)
   return m?.[1] ?? null
+}
+
+// ---------------------------------------------------------------- scan cache
+//
+// A new session (and a hot reload) starts with empty module state, and would
+// read every transcript again: on a busy machine over a gigabyte, the figures
+// climbing from zero while it does. So the scan state is saved under
+// ~/.claude/daily-tokens-cache/ and a new session starts from it, reading only
+// what was appended since. A write is capped at 4 MiB, so the state is split
+// into parts; the manifest naming them is renamed into place last, so a reader
+// sees a whole generation or none. Anything that does not check out is ignored
+// and the scan starts over.
+
+// Bump when the cached fields or their meaning change; the prices are folded in,
+// so a new price table rescans with it.
+const CACHE_V = `scan-1|${PRICES.map(p => p.slice(1).join('/')).join(',')}|${FALLBACK.join('/')}`
+const CACHE_PART = 3 * 1024 * 1024 // characters a part (ASCII: bytes)
+const CACHE_MAX_PARTS = 40
+const CACHE_EVERY = 60_000 // the most often a session saves
+
+let cacheSavedAt = 0
+let cacheGen = ''
+
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+const isStr = (v: unknown): v is string => typeof v === 'string' && v.length < 4096
+const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
+
+// JSON with every non-ASCII character escaped, so a part's characters are its
+// bytes and a range read never cuts one.
+const asciiJson = (v: unknown) => JSON.stringify(v).replace(/[\u007f-\uffff]/g, ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`)
+
+function dumpState(): unknown {
+  const files: string[] = []
+  const fileNo = new Map<string, number>()
+  const fid = (f: string) => {
+    let n = fileNo.get(f)
+    if (n === undefined) { n = files.length; files.push(f); fileNo.set(f, n) }
+    return n
+  }
+  const offsets = [...state.offsets].map(([f, o]) => [fid(f), o])
+  const buckets = [...state.buckets].map(([k, b]) => [
+    k,
+    KINDS.map(x => b.t[x]),
+    KINDS.map(x => b.c[x]),
+    b.requests,
+    [...b.models.values()].map(m => [m.model, m.tokens, m.cost, m.isPriced ? 1 : 0, m.requests, m.output, m.cacheRead]),
+    [...b.files].map(fid),
+    [...b.projects].map(([name, p]) => [name, p.tokens, p.cost, p.requests, [...p.files].map(fid)]),
+    [b.sub.tokens, b.sub.cost, b.sub.requests],
+    [...b.clients].map(([name, c]) => [name, c.tokens, c.cost, c.requests]),
+  ])
+  return {
+    v: CACHE_V,
+    at: Date.now(),
+    files,
+    offsets,
+    seen: [...state.seen],
+    buckets,
+    life: [...state.life].map(([d, v]) => [d, v.tokens, v.cost, v.requests]),
+    tasks: [...state.tasks].map(([f, t]) => [fid(f), t.start, t.last, t.project]),
+    longest: state.longestTask ? [state.longestTask.ms, state.longestTask.start, state.longestTask.project] : null,
+    subListed: [...state.subListed],
+  }
+}
+
+// Fills `state` from a cached dump; false (state untouched) when it does not check out.
+function loadState(o: any, horizon: number): boolean {
+  if (!o || typeof o !== 'object' || o.v !== CACHE_V || !Array.isArray(o.files) || !o.files.every(isStr)) return false
+  const files: string[] = o.files
+  const file = (n: unknown) => (isNum(n) && n >= 0 && n < files.length ? files[n]! : null)
+  const next = {
+    offsets: new Map<string, number>(),
+    seen: new Set<string>(),
+    buckets: new Map<number, Bucket>(),
+    life: new Map<string, HeatCell>(),
+    tasks: new Map<string, { start: number; last: number; project: string }>(),
+    longestTask: null as { ms: number; start: number; project: string } | null,
+    subListed: new Map<string, number>(),
+  }
+  for (const r of arr(o.offsets)) {
+    const [n, off] = arr(r)
+    const f = file(n)
+    if (f !== null && isNum(off) && off >= 0) next.offsets.set(f, off)
+  }
+  for (const k of arr(o.seen)) if (typeof k === 'string' && k.length <= 16) next.seen.add(k)
+  const counts = (v: unknown) => {
+    const a = arr(v)
+    return a.length === 4 && a.every(isNum) ? { input: a[0] as number, cacheWrite: a[1] as number, cacheRead: a[2] as number, output: a[3] as number } : null
+  }
+  for (const r of arr(o.buckets)) {
+    const [k, t, c, requests, models, bfiles, projects, sub, clients] = arr(r)
+    const tt = counts(t), cc = counts(c)
+    const sb = arr(sub)
+    if (!isNum(k) || k < horizon || !tt || !cc || !isNum(requests) || sb.length !== 3 || !sb.every(isNum)) continue
+    const b: Bucket = {
+      t: tt, c: cc, requests,
+      models: new Map(), files: new Set(), projects: new Map(),
+      sub: { tokens: sb[0] as number, cost: sb[1] as number, requests: sb[2] as number },
+      clients: new Map(),
+    }
+    for (const m of arr(models)) {
+      const [model, tokens, cost, priced, req, output, cacheRead] = arr(m)
+      if (isStr(model) && [tokens, cost, req, output, cacheRead].every(isNum)) {
+        b.models.set(model, { model, tokens: tokens as number, cost: cost as number, isPriced: priced === 1, requests: req as number, output: output as number, cacheRead: cacheRead as number })
+      }
+    }
+    for (const n of arr(bfiles)) { const f = file(n); if (f !== null) b.files.add(f) }
+    for (const pr of arr(projects)) {
+      const [name, tokens, cost, req, pf] = arr(pr)
+      if (!isStr(name) || ![tokens, cost, req].every(isNum)) continue
+      const set = new Set<string>()
+      for (const n of arr(pf)) { const f = file(n); if (f !== null) set.add(f) }
+      b.projects.set(name, { tokens: tokens as number, cost: cost as number, requests: req as number, files: set })
+    }
+    for (const cl of arr(clients)) {
+      const [name, tokens, cost, req] = arr(cl)
+      if (isStr(name) && [tokens, cost, req].every(isNum)) b.clients.set(name, { tokens: tokens as number, cost: cost as number, requests: req as number })
+    }
+    next.buckets.set(k, b)
+  }
+  for (const r of arr(o.life)) {
+    const [d, tokens, cost, req] = arr(r)
+    if (typeof d === 'string' && /^\d{4}-\d\d-\d\d$/.test(d) && [tokens, cost, req].every(isNum)) next.life.set(d, { tokens: tokens as number, cost: cost as number, requests: req as number })
+  }
+  for (const r of arr(o.tasks)) {
+    const [n, start, last, project] = arr(r)
+    const f = file(n)
+    if (f !== null && isNum(start) && isNum(last) && isStr(project)) next.tasks.set(f, { start, last, project })
+  }
+  const lt = arr(o.longest)
+  if (lt.length === 3 && isNum(lt[0]) && isNum(lt[1]) && isStr(lt[2])) next.longestTask = { ms: lt[0], start: lt[1], project: lt[2] }
+  for (const r of arr(o.subListed)) {
+    const [base, mtime] = arr(r)
+    if (isStr(base) && isNum(mtime)) next.subListed.set(base, mtime)
+  }
+  Object.assign(state, next)
+  return true
+}
+
+// Reads the newest whole cache generation into `state`; true when it did.
+async function loadCache($: EngineInterface, root: string, horizon: number): Promise<boolean> {
+  const dir = `${root}/daily-tokens-cache`
+  try {
+    const manifest = JSON.parse(await $.fs.read(`${dir}/manifest.json`)) as { v?: unknown; gen?: unknown; parts?: unknown }
+    if (manifest.v !== CACHE_V || typeof manifest.gen !== 'string' || !/^[a-z0-9]{1,20}$/.test(manifest.gen)) return false
+    const parts = manifest.parts
+    if (!isNum(parts) || parts < 1 || parts > CACHE_MAX_PARTS) return false
+    let text = ''
+    for (let i = 0; i < parts; i++) text += await $.fs.read(`${dir}/${manifest.gen}-${i}.json`)
+    cacheGen = manifest.gen
+    return loadState(JSON.parse(text), horizon)
+  } catch {
+    return false // none yet, a part another session removed, or not whole
+  }
+}
+
+async function saveCache($: EngineInterface, root: string): Promise<void> {
+  const now = Date.now()
+  if (now - cacheSavedAt < CACHE_EVERY) return
+  cacheSavedAt = now
+  const dir = `${root}/daily-tokens-cache`
+  const text = asciiJson(dumpState())
+  const parts = Math.ceil(text.length / CACHE_PART)
+  if (parts > CACHE_MAX_PARTS) return
+  const gen = now.toString(36)
+  try {
+    for (let i = 0; i < parts; i++) await $.fs.write(`${dir}/${gen}-${i}.json`, text.slice(i * CACHE_PART, (i + 1) * CACHE_PART))
+    await $.fs.write(`${dir}/manifest.tmp-${gen}`, JSON.stringify({ v: CACHE_V, gen, parts }))
+    await $.fs.rename(`${dir}/manifest.tmp-${gen}`, `${dir}/manifest.json`)
+  } catch {
+    return
+  }
+  // Keep the generation just replaced (a session may be reading it); remove older ones.
+  const keep = new Set([gen, cacheGen])
+  cacheGen = gen
+  try {
+    for (const f of await $.fs.list(dir)) {
+      const m = /^([a-z0-9]+)-\d+\.json$|^manifest\.tmp-([a-z0-9]+)$/.exec(f.name)
+      const g = m?.[1] ?? m?.[2]
+      if (g && !keep.has(g) && now - f.mtimeMs > CACHE_EVERY) await $.fs.remove(`${dir}/${f.name}`).catch(() => {})
+    }
+  } catch {}
 }
 
 function windowStart(l: LimitRow | undefined, kind: string, now: number): number {
@@ -740,6 +963,13 @@ async function refresh($: EngineInterface): Promise<void> {
       return
     }
     const mine = transcriptPath.replace(/\\/g, '/').replace(/\.jsonl$/, '')
+    // A new session or a reload: start from the cache when there is one. This
+    // session's own files are read again, for its totals (their replies are
+    // already seen, so nothing counts twice).
+    if (state.offsets.size === 0 && await loadCache($, root, horizon)) {
+      for (const f of [...state.offsets.keys()]) if (f === `${mine}.jsonl` || f.startsWith(`${mine}/`)) state.offsets.delete(f)
+      await update($, stats, () => snapshot(lv, null))
+    }
 
     // Only files that grew since the last scan, newest first, so today's
     // figures arrive before the lifetime totals finish on a first scan.
@@ -789,6 +1019,10 @@ async function refresh($: EngineInterface): Promise<void> {
     const snap = snapshot(lv, null)
     await update($, stats, () => snap)
     await pinStatus($, snap, lv)
+    if (jobs.length > 0) {
+      if (isFirst) cacheSavedAt = 0
+      await saveCache($, root)
+    }
   } catch (err) {
     await update($, stats, () => snapshot(lv, String(err)))
   } finally {
@@ -827,8 +1061,14 @@ async function checkAlerts($: EngineInterface, lv: Live): Promise<void> {
   }
   if (lv.contextPercent !== null && lv.contextPercent < 50) ctxAlerted = false
   if (fresh.length === 0) return
-  let seen: Record<string, number> = {}
-  try { seen = ((await $.store.get(ALERTS_KEY)) as Record<string, number> | undefined) ?? {} } catch {}
+  // Only well-formed entries of the stored record, in an object with no prototype.
+  const seen: Record<string, number> = Object.create(null)
+  try {
+    const got = await $.store.get(ALERTS_KEY)
+    if (got && typeof got === 'object' && !Array.isArray(got)) {
+      for (const [k, v] of Object.entries(got).slice(0, 500)) if (k.length < 200 && isNum(v)) seen[k] = v
+    }
+  } catch {}
   const now = Date.now()
   const todo = fresh.filter(f => !(f.key in seen))
   if (todo.length === 0) return
