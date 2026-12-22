@@ -1475,6 +1475,59 @@ function chartSvg(W: number, H: number, body: string, tips: Tip[], extraCss = ''
 
 const HEAT = ['#22211E', '#4A2C20', '#773E24', '#AA532E', '#DD764D', '#F8B088']
 
+// ---------------------------------------------------------------- line charts
+//
+// Time series are drawn as lines with the area below filled. A curve through
+// the points is monotone (Fritsch–Carlson), so it never swings past its
+// neighbours: no bumps above a peak or below zero.
+
+type Pt = [number, number]
+
+function monoPath(pts: Pt[], start = 'M'): string {
+  const n = pts.length
+  if (n === 0) return ''
+  let d = `${start}${f1(pts[0]![0])} ${f1(pts[0]![1])}`
+  if (n === 1) return d
+  const m: number[] = []
+  for (let i = 0; i < n - 1; i++) m.push((pts[i + 1]![1] - pts[i]![1]) / (pts[i + 1]![0] - pts[i]![0] || 1))
+  const t: number[] = [m[0]!]
+  for (let i = 1; i < n - 1; i++) t.push(m[i - 1]! * m[i]! <= 0 ? 0 : (m[i - 1]! + m[i]!) / 2)
+  t.push(m[n - 2]!)
+  for (let i = 0; i < n - 1; i++) {
+    if (m[i] === 0) { t[i] = 0; t[i + 1] = 0; continue }
+    const a = t[i]! / m[i]!, b = t[i + 1]! / m[i]!, q = a * a + b * b
+    if (q > 9) { const k = 3 / Math.sqrt(q); t[i] = k * a * m[i]!; t[i + 1] = k * b * m[i]! }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const [x0, y0] = pts[i]!, [x1, y1] = pts[i + 1]!
+    const h = (x1 - x0) / 3
+    d += `C${f1(x0 + h)} ${f1(y0 + t[i]! * h)} ${f1(x1 - h)} ${f1(y1 - t[i + 1]! * h)} ${f1(x1)} ${f1(y1)}`
+  }
+  return d
+}
+
+// The closed area under a curve, down to `base`.
+function areaPath(pts: Pt[], base: number): string {
+  if (pts.length === 0) return ''
+  return `${monoPath(pts)}L${f1(pts[pts.length - 1]![0])} ${f1(base)}L${f1(pts[0]![0])} ${f1(base)}Z`
+}
+
+// A vertical gradient of `color` for an area fill: strong at the line, faint at the base.
+const areaGrad = (id: string, color: string, top = 0.42, bottom = 0.03) =>
+  `<linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${color}" stop-opacity="${top}"/><stop offset="100%" stop-color="${color}" stop-opacity="${bottom}"/></linearGradient>`
+
+// A hover marker for point `id`: a guide line and dots, shown while its hover target is.
+function hoverMark(id: number, x: number, top: number, bottom: number, dots: [number, string][]): string {
+  let g = `<g id="p${id}" class="pt" pointer-events="none"><line x1="${f1(x)}" x2="${f1(x)}" y1="${top}" y2="${f1(bottom)}" stroke="${T_DIM}" stroke-opacity="0.5" stroke-dasharray="2 3"/>`
+  for (const [y, c] of dots) g += `<circle cx="${f1(x)}" cy="${f1(y)}" r="4" fill="${UI.bg}" stroke="${c}" stroke-width="2"/>`
+  return g + '</g>'
+}
+
+// CSS that shows marker `pN` while hover target `hN` is hovered.
+const markCss = (n: number) =>
+  `.pt{opacity:0;transition:opacity .1s}` + Array.from({ length: n }, (_, i) => `svg:has(#h${i}:hover) #p${i}`).join(',') + (n ? `{opacity:1}` : '')
+
+
 // Tokens by hour for the last 7 days: rows are days (today last), columns hours.
 function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = 'tokens'): string {
   const val = (c: { tokens: number; cost: number }) => (metric === 'cost' ? c.cost : c.tokens)
@@ -1547,50 +1600,63 @@ function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = '
 
 // Daily API-equivalent cost, stacked by kind, for the days given (oldest first).
 function trendSvg(daysIn: DayRow[], W: number, labelOf?: (date: string) => string): string {
-  const s = { days: daysIn }
+  const days = daysIn
   const left = 48, top = 14, bottom = 24, H = tipHeight(6, true) + 8
-  const plotW = W - left, plotH = H - top - bottom
-  const n = s.days.length
-  const slot = plotW / n
-  const barW = Math.max(3, Math.min(26, slot * 0.68))
-  const max = Math.max(1e-9, ...s.days.map(d => d.cost))
+  const plotW = W - left, plotH = H - top - bottom, base = top + plotH
+  const n = days.length
+  const slot = plotW / Math.max(1, n)
+  const max = Math.max(1e-9, ...days.map(d => d.cost))
   const nice = (v: number) => { const p = 10 ** Math.floor(Math.log10(v)); return Math.ceil(v / p) * p }
   const yMax = nice(max)
   let body = ''
+  let marks = ''
   const tips: Tip[] = []
   let avgLabel = ''
   for (const f of [0, 0.5, 1]) {
-    const y = top + plotH - f * plotH
+    const y = base - f * plotH
     body += `<line x1="${left}" x2="${W}" y1="${f1(y)}" y2="${f1(y)}" stroke="${f === 0 ? UI.borderStrong : T_LINE}"${f > 0 ? ' stroke-dasharray="2 4"' : ''}/>`
     body += `<text class="ax" x="${left - 7}" y="${f1(y + 3.5)}" text-anchor="end">${f === 0 ? '0' : fmtUsd(yMax * f)}</text>`
   }
-  const avg = s.days.reduce((a, d) => a + d.cost, 0) / Math.max(1, s.days.filter(d => d.cost > 0).length)
+  const cxOf = (i: number) => left + i * slot + slot / 2
+  // Stacked by kind: layer k is the sum of the kinds up to k. Each layer is
+  // drawn from the top one down, over an opaque base, so a lower layer hides
+  // the one above it where they overlap and no colours mix.
+  const cum = (d: DayRow, upTo: number) => KINDS.slice(0, upTo + 1).reduce((a, k) => a + d.c[k], 0)
+  const yOf = (v: number) => base - (v / yMax) * plotH
+  let defs = ''
+  for (let li = KINDS.length - 1; li >= 0; li--) {
+    const k = KINDS[li]!
+    const pts: Pt[] = days.map((d, i) => [cxOf(i), yOf(cum(d, li))])
+    if (n === 1) {
+      // One day: a short flat band, so it still reads as an area.
+      const [x, y] = pts[0]!
+      pts.splice(0, 1, [x - slot * 0.3, y], [x + slot * 0.3, y])
+    }
+    defs += `<linearGradient id="tg${li}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${COLORS[k]}" stop-opacity="0.78"/><stop offset="100%" stop-color="${COLORS[k]}" stop-opacity="0.5"/></linearGradient>`
+    const area = areaPath(pts, base)
+    body += `<path d="${area}" fill="${UI.bg}"/><path d="${area}" fill="url(#tg${li})"/>`
+    body += `<path d="${monoPath(pts)}" fill="none" stroke="${COLORS[k]}" stroke-width="${li === KINDS.length - 1 ? 1.8 : 1}" stroke-linejoin="round"/>`
+  }
+  const avg = days.reduce((a, d) => a + d.cost, 0) / Math.max(1, days.filter(d => d.cost > 0).length)
   if (avg > 0 && avg <= yMax) {
-    const ay = top + plotH - (avg / yMax) * plotH
-    body += `<line x1="${left}" x2="${W}" y1="${f1(ay)}" y2="${f1(ay)}" stroke="${ACCENT}" stroke-opacity="0.42" stroke-dasharray="4 3"/>`
-    // Drawn last, over the bars, with a halo so the bars do not hide it.
+    const ay = yOf(avg)
+    body += `<line x1="${left}" x2="${W}" y1="${f1(ay)}" y2="${f1(ay)}" stroke="${ACCENT}" stroke-opacity="0.55" stroke-dasharray="4 3"/>`
     avgLabel = `<text x="${W - 2}" y="${f1(Math.max(top + 9, ay - 4))}" text-anchor="end" font-size="9.5" fill="${ACCENT}" stroke="${UI.bg}" stroke-width="3" paint-order="stroke">日均 ${fmtUsd(avg)}</text>`
   }
-  s.days.forEach((d, i) => {
-    const cx = left + i * slot + slot / 2
+  days.forEach((d, i) => {
+    const cx = cxOf(i)
     const isToday = i === n - 1
-    let y = top + plotH
-    for (const k of KINDS) {
-      const h = (d.c[k] / yMax) * plotH
-      if (h <= 0) continue
-      y -= h
-      body += `<rect x="${f1(cx - barW / 2)}" y="${f1(y)}" width="${f1(barW)}" height="${f1(h)}" fill="${COLORS[k]}" fill-opacity="${isToday ? 1 : 0.86}"/>`
-    }
-    if (isToday && d.cost > 0) body += `<rect x="${f1(cx - barW / 2 - 2)}" y="${f1(y - 2)}" width="${f1(barW + 4)}" height="${f1(top + plotH - y + 2)}" rx="2.5" fill="none" stroke="${ACCENT}" stroke-opacity="0.9" stroke-width="1.2"/>`
+    if (isToday && d.cost > 0) body += `<circle cx="${f1(cx)}" cy="${f1(yOf(d.cost))}" r="3.6" fill="#FFB088" stroke="${UI.bg}" stroke-width="1.5"/>`
     const every = n <= 10 ? 1 : n <= 31 ? 5 : 15
     if (isToday || (i % every === (n - 1) % every && (every === 1 || n - 1 - i >= 2))) {
       const edge = cx > W - 18 ? `x="${W - 1}" text-anchor="end"` : `x="${f1(cx)}" text-anchor="middle"`
       body += `<text class="ax" ${edge} y="${H - 7}"${isToday ? ` style="fill:${ACCENT};font-weight:700"` : ''}>${labelOf ? labelOf(d.date) : d.date.slice(5).replace('-', '/')}</text>`
     }
     const id = tips.length
-    body += `<rect id="h${id}" class="hv col" x="${f1(left + i * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" rx="3" fill="#FFFFFF" fill-opacity="0"/>`
+    marks += hoverMark(id, cx, top, base, d.cost > 0 ? [[yOf(d.cost), COLORS.output]] : [])
+    body += `<rect id="h${id}" class="hv" x="${f1(left + i * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" fill="#FFFFFF" fill-opacity="0"/>`
     tips.push({
-      x: cx, top, bottom: top + plotH, side: slot / 2,
+      x: cx, top, bottom: base, side: slot / 2,
       title: `${dayLabel(d.date)}${isToday ? '（今天）' : ''}  ≈ ${fmtUsd(d.cost)}`,
       rows: d.cost > 0
         ? [
@@ -1602,8 +1668,8 @@ function trendSvg(daysIn: DayRow[], W: number, labelOf?: (date: string) => strin
       note: d.cost > 0 && avg > 0 ? `日均 ≈ ${fmtUsd(avg)} 的 ${Math.round((d.cost / avg) * 100)}%` : undefined,
     })
   })
-  body += avgLabel
-  return chartSvg(W, H, body, tips, `.col{transition:fill-opacity .1s}.col:hover{fill-opacity:0.07}`)
+  body += marks + avgLabel
+  return chartSvg(W, H, body, tips, markCss(tips.length), defs)
 }
 
 // One cell per day for the days given (oldest first, today last): columns are
@@ -1817,54 +1883,52 @@ function hourSvg(row: HeatCell[], W: number, now: number, metric: 'tokens' | 'co
   const fmtV = (v: number) => (metric === 'cost' ? fmtUsd(v) : fmtTokens(v))
   const left = 48, top = 12, bottom = 23
   const H = Math.max(150, tipHeight(4, true) + 8)
-  const plotW = W - left, plotH = H - top - bottom
-  const slot = plotW / 24, barW = Math.max(3, Math.min(20, slot * 0.66))
+  const plotW = W - left, plotH = H - top - bottom, base = top + plotH
+  const slot = plotW / 24
   const max = Math.max(1e-9, ...row.map(val))
   const total = row.reduce((a, c) => a + val(c), 0)
   const nowHour = new Date(now).getHours()
   let body = ''
+  let marks = ''
   const tips: Tip[] = []
   for (const f of [0, 0.5, 1]) {
-    const y = top + plotH - f * plotH
+    const y = base - f * plotH
     body += `<line x1="${left}" x2="${W}" y1="${f1(y)}" y2="${f1(y)}" stroke="${f === 0 ? UI.borderStrong : T_LINE}"${f > 0 ? ' stroke-dasharray="2 4"' : ''}/>`
     body += `<text class="ax" x="${left - 7}" y="${f1(y + 3.5)}" text-anchor="end">${f === 0 ? '0' : fmtV(max * f)}</text>`
   }
+  const cxOf = (h: number) => left + h * slot + slot / 2
+  const yOf = (c: HeatCell) => base - (val(c) / max) * plotH
+  // The hours so far: the line stops at the current one.
+  const pts: Pt[] = row.slice(0, nowHour + 1).map((c, h) => [cxOf(h), yOf(c)])
+  body += `<path d="${areaPath(pts, base)}" fill="url(#ha)"/>`
+  body += `<path d="${monoPath(pts)}" fill="none" stroke="${ACCENT}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`
+  if (pts.length > 0) {
+    const [nx, ny] = pts[pts.length - 1]!
+    body += `<circle cx="${f1(nx)}" cy="${f1(ny)}" r="3.6" fill="#FFB088" stroke="${UI.bg}" stroke-width="1.5"/>`
+  }
   row.forEach((c, h) => {
-    const cx = left + h * slot + slot / 2
+    const cx = cxOf(h)
     const isNow = h === nowHour
     if (isNow || (h % 3 === 0 && Math.abs(h - nowHour) > 1)) {
       body += `<text class="ax" x="${f1(cx)}" y="${H - 6}" text-anchor="middle"${isNow ? ` style="fill:${ACCENT};font-weight:700"` : ''}>${String(h).padStart(2, '0')}</text>`
     }
-    if (h > nowHour) {
-      body += `<line x1="${f1(cx - barW / 2)}" x2="${f1(cx + barW / 2)}" y1="${top + plotH - 1}" y2="${top + plotH - 1}" stroke="${UI.borderStrong}" stroke-dasharray="2 2"/>`
-      return
-    }
-    const bh = (val(c) / max) * plotH
-    if (bh > 0) {
-      const hDraw = Math.max(2, bh)
-      const by = top + plotH - hDraw
-      body += `<rect x="${f1(cx - barW / 2)}" y="${f1(by)}" width="${f1(barW)}" height="${f1(hDraw)}" rx="2.5" fill="url(#${isNow ? 'hgn' : 'hg'})"${isNow ? ` stroke="#FFB896" stroke-opacity="0.55" stroke-width="0.9"` : ''}/>`
-    }
-    if (c.requests > 0) {
-      const id = tips.length
-      body += `<rect id="h${id}" class="hv col" x="${f1(left + h * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" rx="3" fill="#FFFFFF" fill-opacity="0"/>`
-      tips.push({
-        x: cx, top, bottom: top + plotH, side: slot / 2,
-        title: `今天 ${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00${isNow ? '（进行中）' : ''}`,
-        rows: [
-          { label: 'API 等值', value: `≈ ${fmtUsd(c.cost)}` },
-          { label: 'Tokens', value: fmtTokens(c.tokens) },
-          { label: '请求', value: `${c.requests} 次` },
-          { label: '占今天', value: `${Math.round((val(c) / Math.max(1e-9, total)) * 100)}%` },
-        ],
-        note: c.requests > 0 ? `每次请求 ≈ ${fmtUsd(c.cost / c.requests)}` : undefined,
-      })
-    }
+    if (h > nowHour || c.requests === 0) return
+    const id = tips.length
+    marks += hoverMark(id, cx, top, base, [[yOf(c), ACCENT]])
+    body += `<rect id="h${id}" class="hv" x="${f1(left + h * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" fill="#FFFFFF" fill-opacity="0"/>`
+    tips.push({
+      x: cx, top, bottom: base, side: slot / 2,
+      title: `今天 ${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00${isNow ? '（进行中）' : ''}`,
+      rows: [
+        { label: 'API 等值', value: `≈ ${fmtUsd(c.cost)}` },
+        { label: 'Tokens', value: fmtTokens(c.tokens) },
+        { label: '请求', value: `${c.requests} 次` },
+        { label: '占今天', value: `${Math.round((val(c) / Math.max(1e-9, total)) * 100)}%` },
+      ],
+      note: `每次请求 ≈ ${fmtUsd(c.cost / c.requests)}`,
+    })
   })
-  const defs =
-    `<linearGradient id="hg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#E5845E" stop-opacity="0.92"/><stop offset="100%" stop-color="#B85633" stop-opacity="0.72"/></linearGradient>` +
-    `<linearGradient id="hgn" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#FFB088"/><stop offset="100%" stop-color="${ACCENT}"/></linearGradient>`
-  return chartSvg(W, H, body, tips, `.col{transition:fill-opacity .1s}.col:hover{fill-opacity:0.07}`, defs)
+  return chartSvg(W, H, body + marks, tips, markCss(tips.length), areaGrad('ha', ACCENT, 0.5, 0.04))
 }
 
 // This session's calls: a bar of output speed per call, and a dot for its
@@ -1873,37 +1937,48 @@ function hourSvg(row: HeatCell[], W: number, now: number, metric: 'tokens' | 'co
 function callsSvg(list: Call[], W: number): string {
   const left = 44, right = 44, top = 12, bottom = 20
   const H = Math.max(150, tipHeight(7, true) + 8)
-  const plotW = W - left - right, plotH = H - top - bottom
-  const n = Math.max(list.length, 10)
-  const slot = plotW / n, barW = Math.max(2, Math.min(16, slot * 0.62))
+  const plotW = W - left - right, plotH = H - top - bottom, base = top + plotH
+  // The points spread over the whole width, however few calls there are.
+  const n = Math.max(list.length, 1)
+  const slot = plotW / n
   const maxT = Math.max(1, ...list.map(c => c.tokensPerSecond ?? 0))
   const maxF = Math.max(1000, ...list.map(c => c.ttftMs ?? 0))
   let body = ''
+  let marks = ''
   const tips: Tip[] = []
   for (const f of [0, 0.5, 1]) {
-    const y = top + plotH - f * plotH
+    const y = base - f * plotH
     body += `<line x1="${left}" x2="${W - right}" y1="${f1(y)}" y2="${f1(y)}" stroke="${f === 0 ? UI.borderStrong : T_LINE}"${f > 0 ? ' stroke-dasharray="2 4"' : ''}/>`
     body += `<text class="ax" x="${left - 7}" y="${f1(y + 3.5)}" text-anchor="end">${f === 0 ? '0' : Math.round(maxT * f)}</text>`
     body += `<text class="ax" x="${W - right + 7}" y="${f1(y + 3.5)}">${f === 0 ? '' : fmtMs(maxF * f)}</text>`
   }
-  body += `<text class="ax" x="${left}" y="${H - 5}">tok/s ▮</text><text class="ax" x="${W - right}" y="${H - 5}" text-anchor="end">● 首字</text>`
-  let path = ''
+  body += `<text class="ax" x="${left}" y="${H - 5}" style="fill:${UI.good}">━ tok/s</text><text class="ax" x="${W - right}" y="${H - 5}" text-anchor="end" style="fill:${UI.infoLight}">┅ 首字</text>`
+  const cxOf = (i: number) => left + i * slot + slot / 2
+  const yT = (v: number) => base - (v / maxT) * plotH
+  const yF = (v: number) => base - (v / maxF) * plotH
+  const speed: Pt[] = []
+  const ttft: Pt[] = []
   list.forEach((c, i) => {
-    const cx = left + i * slot + slot / 2
+    if (c.tokensPerSecond !== null) speed.push([cxOf(i), yT(c.tokensPerSecond)])
+    if (c.ttftMs !== null) ttft.push([cxOf(i), yF(c.ttftMs)])
+  })
+  body += `<path d="${areaPath(speed, base)}" fill="url(#cg)"/>`
+  body += `<path d="${monoPath(speed)}" fill="none" stroke="${UI.good}" stroke-width="2" stroke-linejoin="round"/>`
+  body += `<path d="${monoPath(ttft)}" fill="none" stroke="${UI.infoLight}" stroke-opacity="0.8" stroke-width="1.4" stroke-dasharray="4 3"/>`
+  list.forEach((c, i) => {
+    const cx = cxOf(i)
     const slow = c.ttftMs !== null && c.ttftMs >= SLOW_TTFT
     const miss = c.stepHit !== null && c.stepHit < LOW_HIT
-    if (c.tokensPerSecond !== null) {
-      const bh = Math.max(2, (c.tokensPerSecond / maxT) * plotH)
-      body += `<rect x="${f1(cx - barW / 2)}" y="${f1(top + plotH - bh)}" width="${f1(barW)}" height="${f1(bh)}" rx="2" fill="${miss ? UI.warn : UI.good}" fill-opacity="${miss ? 0.8 : 0.7}"/>`
-    }
-    if (c.ttftMs !== null) {
-      const y = top + plotH - (c.ttftMs / maxF) * plotH
-      path += `${path ? 'L' : 'M'}${f1(cx)} ${f1(y)}`
-      body += `<circle cx="${f1(cx)}" cy="${f1(y)}" r="2.8" fill="${slow ? UI.danger : UI.infoLight}"/>`
-    }
-    body += `<rect id="h${i}" class="hv col" x="${f1(left + i * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" fill="#FFFFFF" fill-opacity="0"/>`
+    // Only the calls worth a look get a dot of their own.
+    if (slow && c.ttftMs !== null) body += `<circle cx="${f1(cx)}" cy="${f1(yF(c.ttftMs))}" r="3.2" fill="${UI.danger}"/>`
+    if (miss && c.tokensPerSecond !== null) body += `<circle cx="${f1(cx)}" cy="${f1(yT(c.tokensPerSecond))}" r="3.2" fill="${UI.warn}"/>`
+    const dots: [number, string][] = []
+    if (c.tokensPerSecond !== null) dots.push([yT(c.tokensPerSecond), UI.good])
+    if (c.ttftMs !== null) dots.push([yF(c.ttftMs), UI.infoLight])
+    marks += hoverMark(i, cx, top, base, dots)
+    body += `<rect id="h${i}" class="hv" x="${f1(left + i * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" fill="#FFFFFF" fill-opacity="0"/>`
     tips.push({
-      x: cx, top, bottom: top + plotH, side: slot / 2,
+      x: cx, top, bottom: base, side: slot / 2,
       title: `${fmtClock(c.at)} · ${c.model.replace(/^claude-/, '')}`,
       rows: [
         { label: '首字', value: fmtMs(c.ttftMs), color: slow ? UI.danger : undefined },
@@ -1916,8 +1991,7 @@ function callsSvg(list: Call[], W: number): string {
       note: `API 等值 ≈ ${fmtUsd(c.cost ?? 0)}`,
     })
   })
-  if (path) body = `<path d="${path}" fill="none" stroke="${UI.infoLight}" stroke-opacity="0.35" stroke-width="1.2"/>` + body
-  return chartSvg(W, H, body, tips, `.col:hover{fill-opacity:0.06}`)
+  return chartSvg(W, H, body + marks, tips, markCss(tips.length), areaGrad('cg', UI.good, 0.38, 0.03))
 }
 
 // The context window by category: one stacked bar, then a legend row per part.
