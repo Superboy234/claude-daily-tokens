@@ -86,12 +86,14 @@ const CALLS = [
   { ...C, at: 1000, ttftMs: 12000, tokensPerSecond: 80, stepHit: 99 },
   { ...C, at: 2000, ttftMs: 900, stepHit: 12, cost: 1.4 },
 ]
+const ORDER = ['limits', 'context', 'today', 'calls', 'week', 'estimate', 'value', 'life', 'heat', 'trend', 'rank']
 const SET = (o: Record<string, unknown> = {}) => ({
-  shape: 'settings-6',
+  shape: 'settings-7',
   value: {
     openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
     heatGrain: 'hour', stripItems: ['tps', 'ttft', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], settingsOpen: true, lifeMode: 'day',
-    alerts: [80, 95], notify: false, extras: ['statusline', 'beside', 'menu'], callFilter: 'all', ...o,
+    alerts: [80, 95], notify: false, extras: ['statusline', 'beside', 'menu'], callFilter: 'all',
+    order: ORDER, orderOpen: false, limitStyle: 'ring', cardStyle: 'full', ...o,
   },
 })
 const VALUES: Record<string, unknown> = {
@@ -241,6 +243,78 @@ test('the heat map can draw one cell a day, and sections can be hidden', async (
     expect((await ui.find({ type: 'Text', text: '用量热力图 · 近 3 月' }))?.text).toBe('用量热力图 · 近 3 月')
     expect(await ui.find({ type: 'Text', text: /^订阅价值$/ })).toBeFalsy()
     await ui.unmount()
+  }
+  VALUES.settings = prev
+})
+
+// What pressing `key` in the pane writes to the settings.
+const pressed = async ($: any, on: any, key: string, o: Record<string, unknown>) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET(o)
+  seed(on)
+  let saved: any = null
+  on('state.set', () => ({ value: { isSet: true, version: 2 } }))
+  on('store.set', (_: unknown, e: any) => ((saved = e.value), { value: undefined }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key })
+  for (let i = 0; i < 20 && !saved; i++) await new Promise(res => (globalThis as any).setTimeout(res, 10))
+  await ui.unmount()
+  VALUES.settings = prev
+  return saved
+}
+
+test('a section moves up in the order, and only by one', async ($, on) => {
+  const saved = await pressed($, on, 'up-today', { orderOpen: true })
+  expect(saved.order.slice(0, 4)).toEqual(['limits', 'today', 'context', 'calls'])
+  expect(saved.order.length).toBe(ORDER.length)
+})
+
+test('a ready-made layout sets the order and hides the rest', async ($, on) => {
+  const saved = await pressed($, on, 'layout-speed', {})
+  expect(saved.order.slice(0, 5)).toEqual(['calls', 'context', 'limits', 'today', 'heat'])
+  expect(saved.hidden).toEqual(['week', 'estimate', 'value', 'life', 'trend', 'rank'])
+})
+
+test('settings saved by an older version get the default layout', async ($, on) => {
+  const saved = await pressed($, on, 's-fold', { order: undefined, limitStyle: 'nope', cardStyle: undefined })
+  expect(saved.order).toEqual(ORDER)
+  expect(saved.limitStyle).toBe('ring')
+  expect(saved.cardStyle).toBe('full')
+})
+
+test('the pane draws its sections in the chosen order', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET({ settingsOpen: false, order: ['rank', 'today', ...ORDER.filter(k => k !== 'rank' && k !== 'today')] })
+  seed(on)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const all = (await ui.findAll({ type: 'Text' })).map((n: any) => n.text)
+    const at = (title: string) => all.indexOf(title)
+    // The range switch goes with the rankings, the first section that uses it.
+    expect(at('范围')).toBeGreaterThan(-1)
+    expect(at('范围')).toBeLessThan(at('项目排行 · 近 1 月'))
+    expect(at('项目排行 · 近 1 月')).toBeLessThan(at('今日'))
+    expect(at('今日')).toBeLessThan(at('订阅额度'))
+    expect(all.filter((x: string) => x === '范围').length).toBe(1)
+    await ui.unmount()
+  }
+  VALUES.settings = prev
+})
+
+test('the limits and the card draw in every style', async ($, on) => {
+  const prev = VALUES.settings
+  seed(on)
+  for (const limitStyle of ['ring', 'cells', 'line']) {
+    for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+      VALUES.settings = SET({ limitStyle, cardStyle: 'slim' })
+      const ui = await $.ui.mount({ ...PANE, surface })
+      expect((await ui.find({ type: 'Text', text: /^剩余 73%$/ }))?.text).toBe('剩余 73%')
+      await ui.unmount()
+      const band = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 100 }, surface } as any)
+      expect(await band.find({ type: 'Text', text: /^本轮最新调用/ })).toBeFalsy()
+      expect((await band.find({ type: 'Text', text: /^≈\$0\.62$/ }))?.text).toBe('≈$0.62')
+      await band.unmount()
+    }
   }
   VALUES.settings = prev
 })

@@ -150,6 +150,14 @@ export type Settings = {
   extras: string[]
   /** What the call list shows: every call, slow first tokens, or low cache hits. */
   callFilter: 'all' | 'slow' | 'lowcache'
+  /** Every pane section, in the order they are drawn (hidden ones included). */
+  order: string[]
+  /** Whether the settings' list of sections is unfolded. */
+  orderOpen: boolean
+  /** How the pane draws a limit window: a ring gauge, ten cells, or one line. */
+  limitStyle: 'ring' | 'cells' | 'line'
+  /** The card above the prompt: the full one, or one row of meters. */
+  cardStyle: 'full' | 'slim'
 }
 
 export type Stats = {
