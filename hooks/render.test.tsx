@@ -149,7 +149,7 @@ test('the band draws the card and a one-line strip', async ($, on) => {
     } as any)
     expect((await ui.find({ type: 'Text', text: /^≈\$0\.62$/ }))?.text).toBe('≈$0.62')
     expect((await ui.find({ type: 'Text', text: /^≈\$0\.40$/ }))?.text).toBe('≈$0.40')
-    if (surface === 'terminal') expect((await ui.find({ type: 'Text', text: /226\.6 t\/s/ }))?.text).toContain('226.6')
+    if (surface === 'terminal') expect((await ui.find({ type: 'Text', text: /227 tok\/s/ }))?.text).toContain('227 tok/s')
     await ui.press({ key: 'open' })
     expect(opened).toBe('daily-tokens')
     await ui.unmount()
@@ -216,10 +216,10 @@ test('a narrow collapsed strip drops minor items but keeps the cost', async ($, 
   seed(on)
   const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 50 }, surface: 'desktop' } as any)
   expect((await ui.find({ type: 'Text', text: /^≈\$0\.62$/ }))?.text).toBe('≈$0.62')
-  expect(await ui.find({ type: 'Text', text: /^Cache $/ })).toBeFalsy()
+  expect(await ui.find({ type: 'Text', text: /^缓存 $/ })).toBeFalsy()
   await ui.unmount()
   const wide = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 160 }, surface: 'desktop' } as any)
-  expect((await wide.find({ type: 'Text', text: /^Cache $/ }))?.text).toBe('Cache ')
+  expect((await wide.find({ type: 'Text', text: /^缓存 $/ }))?.text).toBe('缓存 ')
   await wide.unmount()
   VALUES.collapsed = false
 })
@@ -228,9 +228,8 @@ test('the pane analyses today: by hour and by model', async ($, on) => {
   seed(on)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: '每小时 · 今天' }))?.text).toBe('每小时 · 今天')
     expect((await ui.find({ type: 'Text', text: '今日模型 · 2 个' }))?.text).toBe('今日模型 · 2 个')
-    expect((await ui.find({ type: 'Text', text: /每次请求/ }))?.text).toContain('每次请求')
+    expect((await ui.find({ type: 'Text', text: /每次 ≈/ }))?.text).toContain('每次 ≈')
     await ui.unmount()
   }
 })
@@ -357,7 +356,7 @@ test('the strip leaves out the items the setting turns off', async ($, on) => {
   VALUES.collapsed = true
   seed(on)
   const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 160 }, surface: 'desktop' } as any)
-  expect(await ui.find({ type: 'Text', text: /^Cache $/ })).toBeFalsy()
+  expect(await ui.find({ type: 'Text', text: /^缓存 $/ })).toBeFalsy()
   expect((await ui.find({ type: 'Text', text: /^5h $/ }))?.text).toBe('5h ')
   await ui.unmount()
   VALUES.collapsed = false
@@ -416,8 +415,8 @@ for (const mode of ['day', 'week', 'total']) {
       if (surface === 'desktop') { await ui.unmount(); continue }
       expect((await ui.find({ type: 'Text', text: /^164\.4亿$/ }))?.text).toBe('164.4亿')
       expect((await ui.find({ type: 'Text', text: /^17\.9亿$/ }))?.text).toBe('17.9亿')
-      expect((await ui.find({ type: 'Text', text: /^9 小时 49 分$/ }))?.text).toBe('9 小时 49 分')
-      expect((await ui.find({ type: 'Text', text: /^目前连续记录$/ }))?.text).toBe('目前连续记录')
+      expect((await ui.find({ type: 'Text', text: /^9 时 49 分$/ }))?.text).toBe('9 时 49 分')
+      expect((await ui.find({ type: 'Text', text: /^当前连续$/ }))?.text).toBe('当前连续')
       await ui.unmount()
     }
     VALUES.settings = prev
@@ -430,7 +429,7 @@ test('the pane sums this calendar week', async ($, on) => {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /^本周$/ }))?.text).toBe('本周')
     expect((await ui.find({ type: 'Text', text: /^本周总用量$/ }))?.text).toBe('本周总用量')
-    expect((await ui.find({ type: 'Text', text: /^每天 · 本周$/ }))?.text).toBe('每天 · 本周')
+    expect((await ui.find({ type: 'Text', text: /整周预计|次请求/ }))).toBeTruthy()
     await ui.unmount()
   }
 })
@@ -439,11 +438,10 @@ test('the pane splits main conversations from subagents', async ($, on) => {
   seed(on)
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    for (const title of ['主对话 / 子代理 · 今天', '主对话 / 子代理 · 本周']) {
-      expect((await ui.find({ type: 'Text', text: title }))?.text).toBe(title)
-    }
-    expect((await ui.find({ type: 'Text', text: /^主对话 \/ 子代理 · \d+ 天$|^主对话 \/ 子代理 · / }))).toBeTruthy()
-    if (surface === 'terminal') expect((await ui.find({ type: 'Text', text: /^子代理$/ }))?.text).toBe('子代理')
+    // One line a section: the main conversations' share, then the subagents'.
+    expect((await ui.find({ type: 'Text', text: /^主对话$/ }))?.text).toBe('主对话')
+    expect((await ui.find({ type: 'Text', text: /^子代理$/ }))?.text).toBe('子代理')
+    expect((await ui.find({ type: 'Text', text: /次（\d+ 个）$/ }))).toBeTruthy()
     await ui.unmount()
   }
 })
