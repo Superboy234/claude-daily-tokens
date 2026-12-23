@@ -88,16 +88,16 @@ const CALLS = [
 ]
 const ORDER = ['limits', 'context', 'today', 'calls', 'week', 'estimate', 'value', 'life', 'heat', 'trend', 'rank']
 const SET = (o: Record<string, unknown> = {}) => ({
-  shape: 'settings-8',
+  shape: 'settings-9',
   value: {
     openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
     heatGrain: 'hour', stripItems: ['tps', 'ttft', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], page: 'all', settingsTab: 'general', lifeMode: 'day',
     alerts: [80, 95], notify: false, extras: ['statusline', 'beside', 'menu'], callFilter: 'all',
-    order: ORDER, orderOpen: false, limitStyle: 'ring', cardStyle: 'full', ...o,
+    order: ORDER, limitStyle: 'ring', cardStyle: 'full', ...o,
   },
 })
 const VALUES: Record<string, unknown> = {
-  stats: { shape: 'stats-8', value: S },
+  stats: { shape: 'stats-9', value: S },
   live: { shape: 'live-2', value: L },
   call: { shape: 'call-2', value: C },
   calls: { shape: 'calls-1', value: CALLS },
@@ -264,13 +264,13 @@ const pressed = async ($: any, on: any, key: string, o: Record<string, unknown>)
 }
 
 test('a section moves up in the order, and only by one', async ($, on) => {
-  const saved = await pressed($, on, 'up-today', { page: 'settings', settingsTab: 'pane', orderOpen: true })
+  const saved = await pressed($, on, 'up-today', { page: 'settings', settingsTab: 'order' })
   expect(saved.order.slice(0, 4)).toEqual(['limits', 'today', 'context', 'calls'])
   expect(saved.order.length).toBe(ORDER.length)
 })
 
 test('a ready-made layout sets the order and hides the rest', async ($, on) => {
-  const saved = await pressed($, on, 'layout-speed', { page: 'settings', settingsTab: 'pane' })
+  const saved = await pressed($, on, 'layout-speed', { page: 'settings', settingsTab: 'order' })
   expect(saved.order.slice(0, 5)).toEqual(['calls', 'context', 'limits', 'today', 'heat'])
   expect(saved.hidden).toEqual(['week', 'estimate', 'value', 'life', 'trend', 'rank'])
 })
@@ -334,7 +334,7 @@ test('the limits and the card draw in every style', async ($, on) => {
       expect((await ui.find({ type: 'Text', text: /^剩余 73%$/ }))?.text).toBe('剩余 73%')
       await ui.unmount()
       const band = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 100 }, surface } as any)
-      expect(await band.find({ type: 'Text', text: /^本轮最新调用/ })).toBeFalsy()
+      expect(await band.find({ type: 'Text', text: /^最新调用/ })).toBeFalsy()
       expect((await band.find({ type: 'Text', text: /^≈\$0\.62$/ }))?.text).toBe('≈$0.62')
       await band.unmount()
     }
@@ -588,4 +588,82 @@ test('a new session starts from the scan cache and saves a new one', async ($, o
   expect(saved.buckets[0][1][0]).toBe(3000)
   const t = await ($ as any).command.run({ command: 'tokens', args: 'clients' })
   expect(JSON.stringify(t)).toContain('CLI')
+})
+
+test('a file that cannot be read is skipped, and the others still count', async ($, on) => {
+  seed(on)
+  const root = 'C:/u/.claude'
+  const mine = `${root}/projects/p/s1.jsonl`
+  let isBusy = true
+  const line = (id: string) => JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), requestId: id, cwd: 'C:/w/p', entrypoint: 'cli',
+    message: { id: `msg_${id}`, model: 'claude-opus-5-5', usage: { input_tokens: 1000, output_tokens: 0 } } }) + '\n'
+  const norm = (p: string) => String(p).replace(/\\/g, '/')
+  let last: any = null
+  on('session.info', () => ({ value: { transcriptPath: mine } }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 0 } } }))
+  on('state.set', (_: unknown, e: any) => { if (e.key === 'stats') last = e.value?.value ?? e.value; return { value: { isSet: true, version: 2 } } })
+  on('store.get', () => ({ value: undefined }))
+  on('fs.read', (_: unknown, e: any) => {
+    const path = norm(e.path)
+    if (path.endsWith('busy.jsonl') && isBusy) return { deny: 'EBUSY: resource busy or locked' } as any
+    if (path.endsWith('gone.jsonl')) return { deny: 'ENOENT: no such file' } as any
+    if (path.endsWith('.jsonl')) return { value: line(path) }
+    return { deny: 'ENOENT: no cache' } as any
+  })
+  on('fs.list', ((_: unknown, e: any) => {
+    const path = norm(e.path)
+    if (path === `${root}/projects`) return { value: [{ name: 'p', kind: 'dir', size: 0, mtimeMs: 0 }] }
+    // An idle session's subagent: its folder is listed once, unless a read of it failed.
+    if (path === `${root}/projects/p/idle/subagents`) return { value: [{ name: 'busy.jsonl', kind: 'file', size: line(`${path}/busy.jsonl`).length, mtimeMs: 0 }] }
+    if (path !== `${root}/projects/p`) return { value: [] }
+    return { value: [{ name: 'idle', kind: 'dir', size: 0, mtimeMs: 0 }, { name: 'idle.jsonl', kind: 'file', size: 0, mtimeMs: 0 }, ...['gone', 's1', 'ok'].map((n, i) => ({ name: `${n}.jsonl`, kind: 'file', size: line(`${root}/projects/p/${n}.jsonl`).length, mtimeMs: Date.now() - i }))] }
+  }) as any)
+  on('fs.write', () => ({ value: undefined }))
+  on('fs.rename', () => ({ value: undefined }))
+  on('fs.remove', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.place', () => ({ value: { isPlaced: true, requestId: 'r' } }))
+  await ($ as any).command.run({ command: 'tokens-card', args: '' })
+  for (let i = 0; i < 40 && !last?.skipped; i++) await new Promise(res => (globalThis as any).setTimeout(res, 50))
+  expect(last.error).toBe(null)
+  expect(last.requests).toBe(2)
+  // The deleted file is no news; the busy one is named by its reason alone.
+  expect(last.skipped).toContain('1 个会话文件')
+  expect(last.skipped).toContain('EBUSY')
+  isBusy = false
+  await ($ as any).command.run({ command: 'tokens-card', args: '' })
+  for (let i = 0; i < 40 && last.requests < 3; i++) await new Promise(res => (globalThis as any).setTimeout(res, 50))
+  expect(last.requests).toBe(3)
+  expect(last.skipped).toBe(null)
+})
+
+test('the report covers this week and what the plan is worth', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET({ plan: 100 })
+  seed(on)
+  let md = ''
+  on('ui.copy', (_: unknown, e: any) => ((md = e.text), { value: { isCopied: true } }))
+  on('session.info', () => ({ value: { transcriptPath: 'C:/u/.claude/projects/p/s1.jsonl' } }))
+  on('fs.write', () => ({ value: undefined }))
+  await ($ as any).command.run({ command: 'tokens', args: 'report' })
+  expect(md).toContain('## 本周')
+  expect(md).toContain('## 订阅价值')
+  expect(md).toContain('订阅方案：Max $100 / 月')
+  VALUES.settings = prev
+})
+
+test('the settings page has tabs of its own', async ($, on) => {
+  const prev = VALUES.settings
+  const only: Record<string, string> = { general: 'open-true', alerts: 'alerts-80', card: 'band-true', strip: 'strip-7', pane: 'limitst-ring', order: 'layout-default' }
+  seed(on)
+  for (const tab of Object.keys(only)) {
+    VALUES.settings = SET({ page: 'settings', settingsTab: tab })
+    for (const surface of ['desktop', 'terminal'] as const) {
+      const ui = await $.ui.mount({ ...PANE, surface })
+      for (const t of Object.keys(only)) expect(await ui.find({ key: `stab-${t}` })).toBeTruthy()
+      for (const [t, k] of Object.entries(only)) expect(!!(await ui.find({ key: k }))).toBe(t === tab)
+      await ui.unmount()
+    }
+  }
+  VALUES.settings = prev
 })

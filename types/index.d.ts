@@ -141,7 +141,7 @@ export type Settings = {
   /** The pane's page: which sections it shows, or the settings. */
   page: 'overview' | 'detail' | 'cost' | 'history' | 'all' | 'settings'
   /** The settings page's own tab. */
-  settingsTab: 'general' | 'card' | 'pane'
+  settingsTab: 'general' | 'alerts' | 'card' | 'strip' | 'pane' | 'order'
   /** What the lifetime grid colours: each day, each week's total, or the running total. */
   lifeMode: 'day' | 'week' | 'total'
   /** Percent-used thresholds of a limit window that raise a reminder (from ALERT_STEPS); empty for none. */
@@ -154,8 +154,6 @@ export type Settings = {
   callFilter: 'all' | 'slow' | 'lowcache'
   /** Every pane section, in the order they are drawn (hidden ones included). */
   order: string[]
-  /** Whether the settings' list of sections is unfolded. */
-  orderOpen: boolean
   /** How the pane draws a limit window: a ring gauge, ten cells, or one line. */
   limitStyle: 'ring' | 'cells' | 'line'
   /** The card above the prompt: the full one, or one row of meters. */
@@ -189,7 +187,10 @@ export type Stats = {
   life: Life
   spend5h: WindowSpend | null
   spend7d: WindowSpend | null
+  /** Why the whole scan failed, or null. */
   error: string | null
+  /** Files the last scan could not read (tried again next time), or null. */
+  skipped: string | null
 }
 
 export type LimitRow = {

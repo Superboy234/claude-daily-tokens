@@ -20,11 +20,12 @@ const DAY = 24 * HOUR
 const SPAN: Record<string, number> = { five_hour: 5 * HOUR, seven_day: 7 * DAY }
 const LIMIT_NAME: Record<string, string> = { five_hour: '5 小时额度', seven_day: '每周额度', spend_limit: '消费额度' }
 
-const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-8' })
+const stats = atom({ plugin: 'daily-tokens', key: 'stats' } as const, null, { shape: 'stats-9' })
 const live = atom({ plugin: 'daily-tokens', key: 'live' } as const, null, { shape: 'live-2' })
 const call = atom({ plugin: 'daily-tokens', key: 'call' } as const, null, { shape: 'call-2' })
 const calls = atom({ plugin: 'daily-tokens', key: 'calls' } as const, [] as Call[], { shape: 'calls-1' })
 const CALL_LOG = 50 // calls kept in the session's call list
+const QUIET_MAX = 5 * 60 * 1000 // unchanged figures are published again after this
 const SLOW_TTFT = 8000 // a first token later than this is slow
 const LOW_HIT = 50 // a call with a cache hit under this (%) is a cache miss
 const collapsed = atom({ plugin: 'daily-tokens', key: 'collapsed' } as const, false)
@@ -50,7 +51,7 @@ const PAGES: [Settings['page'], string, string[]][] = [
   ['all', '全部', SECTION_KEYS],
   ['settings', '设置', []],
 ]
-const SETTINGS_TABS: [Settings['settingsTab'], string][] = [['general', '通用'], ['card', '卡片与状态条'], ['pane', '面板']]
+const SETTINGS_TABS: [Settings['settingsTab'], string][] = [['general', '通用'], ['alerts', '提醒'], ['card', '卡片'], ['strip', '状态条'], ['pane', '样式'], ['order', '布局']]
 // How the pane draws a limit window, and how tall the card above the prompt is.
 const LIMIT_STYLES: [Settings['limitStyle'], string][] = [['ring', '圆环'], ['cells', '分段格'], ['line', '单行']]
 const CARD_STYLES: [Settings['cardStyle'], string][] = [['full', '完整'], ['slim', '精简']]
@@ -58,7 +59,7 @@ const DEFAULT_SETTINGS: Settings = {
   openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
   heatGrain: 'hour', stripItems: STRIP_ITEMS.map(([k]) => k), hidden: [], page: 'overview', settingsTab: 'general', lifeMode: 'day',
   alerts: [80, 95], notify: false, extras: ['statusline', 'beside', 'menu'], callFilter: 'all',
-  order: SECTION_KEYS, orderOpen: false, limitStyle: 'ring', cardStyle: 'full',
+  order: SECTION_KEYS, limitStyle: 'ring', cardStyle: 'full',
 }
 // Reminder thresholds the pane offers, in percent used of a limit window.
 const ALERT_STEPS = [50, 70, 80, 90, 95]
@@ -84,7 +85,7 @@ function forPlan(lv: Live | null, plan: number): Live | null {
 }
 const STRIP_PERIODS = [1, 7, 30, 90]
 const STRIP_LABEL: Record<number, string> = { 1: '今日', 7: '近 1 周', 30: '近 1 月', 90: '近 3 月' }
-const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-8' })
+const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-9' })
 const SETTINGS_KEY = 'settings-1' // in $.store, shared by every session
 const RANGES = [7, 30, 90]
 
@@ -441,8 +442,20 @@ async function scanFile($: EngineInterface, file: string, size: number, isThisSe
     if (used <= 0) break
     scanText(text, lastNl, file, isThisSession, horizon)
     offset += used
+    // Kept range by range: a read that fails later resumes here.
+    state.offsets.set(file, offset)
   }
   state.offsets.set(file, offset)
+}
+
+// Why a file call failed, short enough to show: the engine's message opens with
+// the whole path, which used to push the reason out of view.
+function whyFailed(err: unknown): string {
+  const text = String((err as any)?.message ?? err)
+  const code = /(?:^|:\s*)(E[A-Z]{3,})\b/.exec(text)?.[1] // after a colon: a folder may be named like one
+  if (code) return code
+  const rest = text.replace(/^.*?\$\.fs\.\w+\((?:[^()]|\([^()]*\))*\)\s*:?\s*/s, '').replace(/^HooksError:\s*/, '').trim()
+  return (rest || text).slice(0, 80)
 }
 
 async function listJsonl($: EngineInterface, dir: string, since: number): Promise<{ path: string; size: number }[]> {
@@ -615,8 +628,15 @@ async function loadCache($: EngineInterface, root: string, horizon: number): Pro
 async function saveCache($: EngineInterface, root: string): Promise<void> {
   const now = Date.now()
   if (now - cacheSavedAt < CACHE_EVERY) return
-  cacheSavedAt = now
   const dir = `${root}/daily-tokens-cache`
+  // Every open session scans the same files: one fresh copy a minute is enough.
+  if (cacheSavedAt > 0) {
+    try {
+      const { mtimeMs } = await $.fs.stat(`${dir}/manifest.json`)
+      if (now - mtimeMs >= 0 && now - mtimeMs < CACHE_EVERY) return
+    } catch {}
+  }
+  cacheSavedAt = now
   const text = asciiJson(dumpState())
   const parts = Math.ceil(text.length / CACHE_PART)
   if (parts > CACHE_MAX_PARTS) return
@@ -799,6 +819,7 @@ function snapshot(lv: Live | null, error: string | null): Stats {
     spend5h: spendSince(windowStart(l5, 'five_hour', now)),
     spend7d: spendSince(windowStart(l7, 'seven_day', now)),
     error,
+    skipped: null,
   }
 }
 
@@ -920,7 +941,6 @@ function cleanSettings(v: any): Settings {
     extras: Array.isArray(o.extras) ? EXTRAS.map(([k]) => k).filter(k => o.extras.includes(k)) : DEFAULT_SETTINGS.extras,
     callFilter: o.callFilter === 'slow' || o.callFilter === 'lowcache' ? o.callFilter : 'all',
     order: cleanOrder(o.order),
-    orderOpen: typeof o.orderOpen === 'boolean' ? o.orderOpen : DEFAULT_SETTINGS.orderOpen,
     limitStyle: LIMIT_STYLES.some(([v]) => v === o.limitStyle) ? o.limitStyle : DEFAULT_SETTINGS.limitStyle,
     cardStyle: o.cardStyle === 'slim' ? 'slim' : 'full',
   }
@@ -973,7 +993,7 @@ async function changeSettings($: EngineInterface, patch: Partial<Settings>): Pro
 // With `withParts`, also reads the context window's breakdown (a local
 // estimate, no request), which the periodic refresh does; other readings keep
 // the last one.
-async function refreshLive($: EngineInterface, withParts = false): Promise<Live | null> {
+async function refreshLive($: EngineInterface, withParts = false, force = false): Promise<Live | null> {
   try {
     const u = await $.session.usage(withParts ? { breakdown: 'summary' } : undefined)
     const prev = await read($, live)
@@ -998,7 +1018,9 @@ async function refreshLive($: EngineInterface, withParts = false): Promise<Live 
     if (prevLimits.length === 0) prevLimits = await loadLimits($)
     lv.limits = mergeLimits(lv.limits, prevLimits, lv.updatedAt)
     if (u.rateLimits.length > 0) await saveLimits($, lv.limits)
-    await update($, live, () => lv)
+    // Unchanged readings are published once a minute, for the countdowns.
+    const isSame = prev !== null && lv.updatedAt - prev.updatedAt < 55000 && JSON.stringify({ ...lv, updatedAt: 0 }) === JSON.stringify({ ...prev, updatedAt: 0 })
+    if (force || !isSame) await update($, live, () => lv)
     void checkAlerts($, lv).catch(() => {})
     return lv
   } catch {
@@ -1006,10 +1028,20 @@ async function refreshLive($: EngineInterface, withParts = false): Promise<Live 
   }
 }
 
-async function refresh($: EngineInterface): Promise<void> {
+// Publishes a snapshot, unless it says what the last one did: each write draws
+// the pane again, which a person scrolling it feels. `force` is their 刷新.
+async function publish($: EngineInterface, snap: Stats, force = false): Promise<void> {
+  // A window with no known reset starts "now minus its span": not a change.
+  const said = (x: Stats) => JSON.stringify({ ...x, updatedAt: 0, spend5h: { ...x.spend5h, start: 0 }, spend7d: { ...x.spend7d, start: 0 } })
+  const prev = await read($, stats)
+  if (!force && prev && snap.updatedAt - prev.updatedAt < QUIET_MAX && said(prev) === said(snap)) return
+  await update($, stats, () => snap)
+}
+
+async function refresh($: EngineInterface, force = false): Promise<void> {
   if (busy) return
   busy = true
-  const lv = await refreshLive($, true)
+  const lv = await refreshLive($, true, force)
   try {
     const now = Date.now()
     const horizon = midnight(now - (HORIZON_DAYS - 1) * DAY)
@@ -1018,7 +1050,7 @@ async function refresh($: EngineInterface): Promise<void> {
     const { transcriptPath } = await $.session.info()
     const root = transcriptPath ? claudeDir(transcriptPath) : null
     if (!root) {
-      await update($, stats, () => snapshot(lv, '找不到本地会话记录目录'))
+      await publish($, snapshot(lv, '找不到本地会话记录目录'), force)
       return
     }
     const mine = transcriptPath.replace(/\\/g, '/').replace(/\.jsonl$/, '')
@@ -1064,10 +1096,20 @@ async function refresh($: EngineInterface): Promise<void> {
     let shownAt = Date.now()
     let next = 0
     // A few reads at once: each is a round trip to the host.
+    // One that cannot be read now (deleted since the listing, held by another
+    // program) is left for the next refresh; the rest still count.
+    const failed: string[] = []
     const worker = async () => {
       while (next < jobs.length) {
         const j = jobs[next++]!
-        await scanFile($, j.path, j.size, j.isMine, horizon)
+        try {
+          await scanFile($, j.path, j.size, j.isMine, horizon)
+        } catch (err) {
+          const why = whyFailed(err)
+          // List this session's subagents again next time, idle or not.
+          state.subListed.delete(j.path.replace(/\/subagents\/[^/]+$/, ''))
+          if (why !== 'ENOENT') failed.push(why)
+        }
         if (isFirst && Date.now() - shownAt > 2000) {
           shownAt = Date.now()
           await update($, stats, () => snapshot(lv, null))
@@ -1075,15 +1117,16 @@ async function refresh($: EngineInterface): Promise<void> {
       }
     }
     await Promise.all(Array.from({ length: Math.min(SCAN_PARALLEL, jobs.length) }, worker))
-    const snap = snapshot(lv, null)
-    await update($, stats, () => snap)
+    const skipped = failed.length > 0 ? `${failed.length} 个会话文件这次没读到（${[...new Set(failed)].slice(0, 2).join('、')}），下次刷新会重试` : null
+    const snap: Stats = { ...snapshot(lv, null), skipped }
+    await publish($, snap, force)
     await pinStatus($, snap, lv)
     if (jobs.length > 0) {
       if (isFirst) cacheSavedAt = 0
       await saveCache($, root)
     }
   } catch (err) {
-    await update($, stats, () => snapshot(lv, String(err)))
+    await publish($, snapshot(lv, `统计失败：${whyFailed(err)}`), force)
   } finally {
     busy = false
   }
@@ -1172,7 +1215,7 @@ const LABELS = { input: '输入', cacheWrite: '缓存写入', cacheRead: '缓存
 const KINDS = ['input', 'cacheWrite', 'cacheRead', 'output'] as const
 const ACCENT = '#E07A54'
 const CARD_H = 176
-const SLIM_H = 62 // the slim card's height
+const SLIM_H = 46 // the slim card's height
 const COL_PX = 13 // desktop px per reported column, measured
 const CARD_MIN_W = 480 // below this the card is laid out at 480 and scaled down
 const CARD_BASE_W = 640 // above this the card also grows: laid out narrower, drawn larger
@@ -1334,13 +1377,13 @@ function cellsSvg(pct: number, projected: number | null): string {
 }
 
 // The slim card: speed, context and the limit windows as one row of meters,
-// about a third as tall as the full card.
+// about a quarter as tall as the full card.
 function slimCardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
   const W = Math.max(CARD_MIN_W, Math.round(width)), H = SLIM_H
-  type Meter = { label: string; value: string; color: string; pct: number | null; note: string; hot?: boolean }
+  type Meter = { label: string; value: string; color: string; pct: number | null; note: string; hot?: boolean; to?: number | null }
   const ctx = lv?.contextPercent ?? null
   const meters: Meter[] = [
-    { label: '速度', value: c?.tokensPerSecond != null ? `${Math.round(c.tokensPerSecond)}` : '—', color: T_FG, pct: null, note: c?.tokensPerSecond != null ? 't/s' : '' },
+    { label: c?.ttftMs != null ? `首字 ${fmtMs(c.ttftMs)}` : '速度', value: c?.tokensPerSecond != null ? `${Math.round(c.tokensPerSecond)}` : '—', color: T_FG, pct: null, note: c?.tokensPerSecond != null ? 't/s' : '' },
     {
       label: '上下文', value: ctx !== null ? `${Math.round(ctx)}%` : '—', color: ctx !== null && ctx >= 80 ? levelColor(ctx) : UI.info, pct: ctx ?? 0,
       note: lv && lv.contextTokens !== null ? `余 ${fmtTokens(Math.max(0, lv.contextWindow - lv.contextTokens))}` : '',
@@ -1349,7 +1392,7 @@ function slimCardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
   const limits = (lv?.limits ?? []).filter(l => l.kind === 'five_hour' || l.kind === 'seven_day')
   for (const l of limits) {
     const o = outlook(l, now)
-    meters.push({ label: l.kind === 'five_hour' ? '5h' : '7d', value: `${Math.round(l.percentUsed)}%`, color: levelColor(l.percentUsed), pct: l.percentUsed, note: fmtReset(o.left, l.kind), hot: o.fullAt !== null })
+    meters.push({ label: l.kind === 'five_hour' ? '5h' : '7d', value: `${Math.round(l.percentUsed)}%`, color: levelColor(l.percentUsed), pct: l.percentUsed, note: fmtReset(o.left, l.kind), hot: o.fullAt !== null, to: o.projected })
   }
   if (limits.length === 0) meters.push({ label: '缓存', value: s?.sessionHit != null ? `${s.sessionHit.toFixed(1)}%` : '—', color: UI.cache, pct: s?.sessionHit ?? 0, note: '' })
   // The speed has no bar, so it takes half a slot; the last meter needs no gap (14).
@@ -1359,12 +1402,17 @@ function slimCardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
   let x = 16
   for (const m of meters) {
     const w = (m.pct === null ? slot / 2 : slot) - 14
-    g += `<text x="${f1(x)}" y="19" font-size="11" font-weight="500" fill="${T_DIM}">${esc(m.label)}</text>`
-    g += `<text x="${f1(x)}" y="39" font-size="17" font-weight="700" fill="${m.color}" style="font-variant-numeric:tabular-nums">${esc(m.value)}${m.pct === null && m.note ? `<tspan font-size="11" font-weight="500" fill="${T_DIM}" dx="3">${esc(m.note)}</tspan>` : ''}</text>`
-    if (m.pct !== null) {
-      g += `<text x="${f1(x + w)}" y="38" text-anchor="end" font-size="10.5" fill="${m.hot ? UI.danger : MUTED}" style="font-variant-numeric:tabular-nums">${esc(m.note)}</text>`
-      g += `<rect x="${f1(x)}" y="47" width="${f1(w)}" height="5" rx="2.5" fill="${UI.track}"/>`
-      if (m.pct > 0) g += `<rect x="${f1(x)}" y="47" width="${f1(Math.max(4, (w * Math.min(100, m.pct)) / 100))}" height="5" rx="2.5" fill="${m.color}"/>`
+    const num = 'style="font-variant-numeric:tabular-nums"'
+    if (m.pct === null) {
+      // The speed names itself by its unit; under it, the first token's time.
+      g += `<text x="${f1(x)}" y="22" font-size="15" font-weight="700" fill="${m.color}" ${num}>${esc(m.value)}<tspan font-size="11" font-weight="500" fill="${T_DIM}" dx="3">${esc(m.note)}</tspan></text>`
+      g += `<text x="${f1(x)}" y="37" font-size="10.5" fill="${c?.ttftMs != null && c.ttftMs >= SLOW_TTFT ? UI.warn : T_DIM}" ${num}>${esc(m.label)}</text>`
+    } else {
+      g += `<text x="${f1(x)}" y="22" font-size="11" font-weight="500" fill="${T_DIM}">${esc(m.label)}<tspan font-size="15" font-weight="700" fill="${m.color}" dx="5" ${num}>${esc(m.value)}</tspan></text>`
+      g += `<text x="${f1(x + w)}" y="22" text-anchor="end" font-size="10.5" fill="${m.hot ? UI.danger : T_DIM}" ${num}>${esc(m.note)}</text>`
+      g += `<rect x="${f1(x)}" y="31" width="${f1(w)}" height="5" rx="2.5" fill="${UI.track}"/>`
+      if (m.to != null && m.to > m.pct) g += `<rect x="${f1(x)}" y="31" width="${f1((w * Math.min(100, m.to)) / 100)}" height="5" rx="2.5" fill="${m.hot ? UI.danger : m.color}" fill-opacity="0.3"/>`
+      if (m.pct > 0) g += `<rect x="${f1(x)}" y="31" width="${f1(Math.max(4, (w * Math.min(100, m.pct)) / 100))}" height="5" rx="2.5" fill="${m.color}"/>`
     }
     x += w + 14
   }
@@ -1403,7 +1451,7 @@ function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
 
   // header
   g += `<rect x="16" y="12" width="3" height="13" rx="1.5" fill="${ACCENT}"/>`
-  g += t(25, 23, '本轮最新调用', `font-size="13.5" font-weight="700" letter-spacing="0.2"`)
+  g += t(25, 23, '最新调用', `font-size="13.5" font-weight="700" letter-spacing="0.2"`)
   let cx = W - 16
   const chip = (label: string, fill: string, stroke: string, color: string) => {
     const w = [...label].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? 11.2 : 6.6), 0) + 18
@@ -1430,7 +1478,7 @@ function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
     ['上下文窗口', ctxPct !== null ? `${Math.round(ctxPct)}%` : '—', '', blue, blue,
       left !== null ? `余 ${fmtTokens(left)} / ${fmtTokens(win)}` : win ? `窗口 ${fmtTokens(win)}` : ''],
     ['累计缓存命中', s?.sessionHit != null ? `${s.sessionHit.toFixed(1)}%` : '—', '', green, green,
-      stepHit !== null ? `本步 ${stepHit.toFixed(1)}%` : ''],
+      stepHit !== null ? `本次 ${stepHit.toFixed(1)}%` : ''],
   ]
   const tw = (W - 32 - 16) / 3
   tiles.forEach(([label, value, unit, color, dot, sub], i) => {
@@ -1563,7 +1611,7 @@ function tipLayer(tips: Tip[], W: number, H: number): { css: string; layer: stri
 // pane shrinks an Svg drawn taller than about 230 px to fit (keeping its
 // aspect), so the zoom stops where a chart would pass SVG_MAX_H.
 const CHART_BASE_W = 440
-const CHART_MAX_ZOOM = 1.8
+const CHART_MAX_ZOOM = 1.1 // the tallest charts allow no more, and one scale keeps their type alike
 const SVG_MAX_H = 216
 let chartZoom = 1
 let lastChartH = 0
@@ -1675,7 +1723,7 @@ function heatSvg(s: Stats, W: number, now: number, metric: 'tokens' | 'cost' = '
     const dayTokens = row.reduce((n, c) => n + c.tokens, 0)
     const dayCost = row.reduce((n, c) => n + c.cost, 0)
     body += `<text x="0" y="${f1(y + cellH / 2 + 4)}" font-size="11.5" fill="${isToday ? ACCENT : T_DIM}"${isToday ? ' font-weight="700"' : ''}>${esc(dayLabel(date))}</text>`
-    body += `<text x="${W}" y="${f1(y + cellH / 2 + 4)}" text-anchor="end" font-size="11.5" fill="${dayCost > 0 ? (isToday ? T_FG : '#CBC7BE') : MUTED}"${isToday && dayCost > 0 ? ' font-weight="600"' : ''} style="font-variant-numeric:tabular-nums">${dayCost > 0 ? fmtUsd(dayCost) : '—'}</text>`
+    body += `<text x="${W}" y="${f1(y + cellH / 2 + 4)}" text-anchor="end" font-size="11.5" fill="${dayCost > 0 ? (isToday ? T_FG : '#CBC7BE') : MUTED}"${isToday && dayCost > 0 ? ' font-weight="600"' : ''} style="font-variant-numeric:tabular-nums">${dayCost > 0 ? fmtV(metric === 'cost' ? dayCost : dayTokens) : '—'}</text>`
     row.forEach((c, h) => {
       const x = labelW + h * (cellW + gap)
       const isFuture = isToday && h > nowHour
@@ -1733,7 +1781,6 @@ function trendSvg(daysIn: DayRow[], W: number, labelOf?: (date: string) => strin
   let body = ''
   let marks = ''
   const tips: Tip[] = []
-  let avgLabel = ''
   for (const f of [0, 0.5, 1]) {
     const y = base - f * plotH
     body += `<line x1="${left}" x2="${W}" y1="${f1(y)}" y2="${f1(y)}" stroke="${f === 0 ? UI.borderStrong : T_LINE}"${f > 0 ? ' stroke-dasharray="2 4"' : ''}/>`
@@ -1763,7 +1810,6 @@ function trendSvg(daysIn: DayRow[], W: number, labelOf?: (date: string) => strin
   if (avg > 0 && avg <= yMax) {
     const ay = yOf(avg)
     body += `<line x1="${left}" x2="${W}" y1="${f1(ay)}" y2="${f1(ay)}" stroke="${ACCENT}" stroke-opacity="0.55" stroke-dasharray="4 3"/>`
-    avgLabel = `<text x="${W - 2}" y="${f1(Math.max(top + 9, ay - 4))}" text-anchor="end" font-size="9.5" fill="${ACCENT}" stroke="${UI.bg}" stroke-width="3" paint-order="stroke">日均 ${fmtUsd(avg)}</text>`
   }
   days.forEach((d, i) => {
     const cx = cxOf(i)
@@ -1790,7 +1836,7 @@ function trendSvg(daysIn: DayRow[], W: number, labelOf?: (date: string) => strin
       note: d.cost > 0 && avg > 0 ? `日均 ≈ ${fmtUsd(avg)} 的 ${Math.round((d.cost / avg) * 100)}%` : undefined,
     })
   })
-  body += marks + avgLabel
+  body += marks
   return chartSvg(W, H, body, tips, markCss(tips.length), defs)
 }
 
@@ -2058,7 +2104,7 @@ function hourSvg(row: HeatCell[], W: number, now: number, metric: 'tokens' | 'co
 // tinted. Every call has a tooltip.
 function callsSvg(list: Call[], W: number): string {
   const left = 44, right = 44, top = 12, bottom = 20
-  const H = Math.max(150, tipHeight(7, true) + 8)
+  const H = Math.max(150, tipHeight(6, true) + 8)
   const plotW = W - left - right, plotH = H - top - bottom, base = top + plotH
   // The points spread over the whole width, however few calls there are.
   const n = Math.max(list.length, 1)
@@ -2105,8 +2151,7 @@ function callsSvg(list: Call[], W: number): string {
       rows: [
         { label: '首字', value: fmtMs(c.ttftMs), color: slow ? UI.danger : undefined },
         { label: '输出速度', value: c.tokensPerSecond !== null ? `${c.tokensPerSecond.toFixed(1)} tok/s` : '—' },
-        { label: '耗时', value: fmtMs(c.durationMs) },
-        { label: '输出', value: fmtTokens(c.outputTokens) },
+        { label: '输出 / 耗时', value: `${fmtTokens(c.outputTokens)} / ${fmtMs(c.durationMs)}` },
         { label: '新输入 / 缓存', value: `${fmtTokens(c.newTokens)} / ${fmtTokens(c.cachedTokens)}` },
         { label: '缓存命中', value: c.stepHit !== null ? `${c.stepHit.toFixed(1)}%` : '—', color: miss ? UI.warn : undefined },
       ],
@@ -2164,10 +2209,10 @@ function rankSvg(rows: RankRow[], W: number, color: string, total0?: number, max
   const H = Math.max(rowH * rows.length + top + 4, tipH + 8)
   const total = total0 ?? Math.max(1e-9, rows.reduce((a, r) => a + r.cost, 0))
   const max = max0 ?? Math.max(1e-9, ...rows.map(r => r.cost))
-  const nameW = Math.min(240, Math.max(150, W * 0.34))
+  const nameW = Math.min(240, Math.max(150, W * 0.4))
   const costW = 74, tokW = 40
   const barX = nameW + 10, barW = Math.max(40, W - barX - costW - tokW - 18)
-  const maxChars = Math.floor((nameW - 14) / 7.8)
+  const maxChars = Math.floor((barX - 19 - 4) / 7.4)
   let body = ''
   const tips: Tip[] = []
   rows.forEach((r, i) => {
@@ -2278,11 +2323,44 @@ function callsText(list: Call[], n = 15): string {
 }
 
 // A Markdown summary: limits, today, the ranges, top models, projects and clients.
-function reportMd(s: Stats | null, lv: Live | null, list: Call[]): string {
+// This calendar week from Monday, and last week up to the same weekday.
+function weekLines(s: Stats): string[] {
+  const n = ((new Date(`${s.date}T12:00:00`).getDay() + 6) % 7) + 1 // the rows end at s.date
+  const sum = (rows: DayRow[]) => rows.reduce((a, d) => ({ cost: a.cost + d.cost, tokens: a.tokens + d.tokens, requests: a.requests + d.requests, sub: a.sub + (d.sub?.cost ?? 0) }), { cost: 0, tokens: 0, requests: 0, sub: 0 })
+  const now = sum(s.days.slice(-n))
+  const last = s.days.length >= n + 7 ? sum(s.days.slice(-(n + 7), -7)) : null
+  const out = [`- 周一至今：≈ ${fmtUsd(now.cost)} · ${fmtTokens(now.tokens)} tokens · ${now.requests} 次请求`]
+  if (last && last.cost > 0) out.push(`- 上周同期：≈ ${fmtUsd(last.cost)}（${now.cost >= last.cost ? '+' : '−'}${Math.abs(Math.round(((now.cost - last.cost) / last.cost) * 100))}%）`)
+  if (now.cost > 0) out.push(`- 主对话 ≈ ${fmtUsd(now.cost - now.sub)}，子代理 ≈ ${fmtUsd(now.sub)}（${Math.round((now.sub / now.cost) * 100)}%）`)
+  return out
+}
+
+// What the plan is worth at API prices: the last 30 days, and each window used in full.
+function valueLines(s: Stats, lv: Live | null, plan: number): string[] {
+  const times = (v: number) => (plan > 0 ? `，订阅费的 ${(v / plan).toFixed(1)} 倍` : '')
+  const full = (kind: string, spend: WindowSpend | null) => {
+    const l = lv?.limits.find(x => x.kind === kind)
+    return l && spend && l.percentUsed >= 1 ? spend.cost / (l.percentUsed / 100) : null
+  }
+  const out: string[] = []
+  if (plan > 0) out.push(`- 订阅方案：${PLANS.find(([v]) => v === plan)?.[1] ?? ''} / 月`)
+  const m30 = s.ranges?.find(r => r.days === 30)?.cost ?? null
+  if (m30 !== null) out.push(`- 近 30 天实际用量：≈ ${fmtUsd(m30)}${times(m30)}`)
+  const w = full('seven_day', s.spend7d)
+  if (w !== null) out.push(`- 每周额度用满：≈ ${fmtUsd(w)}；折成一个月 ≈ ${fmtUsd((w * 30) / 7)}${times((w * 30) / 7)}`)
+  const h = full('five_hour', s.spend5h)
+  if (h !== null) out.push(`- 5 小时额度用满：≈ ${fmtUsd(h)}`)
+  return out
+}
+
+function reportMd(s: Stats | null, lv: Live | null, list: Call[], plan = 0): string {
   const out: string[] = [`# Claude 用量报告`, '', `生成于 ${s?.date ?? localDate(new Date())} ${fmtClock(Date.now())}。费用按 Anthropic API 标价估算，不是订阅实际扣费。`, '']
   out.push('## 额度', '', '```', quotaText(lv), '```', '')
   if (s) {
     out.push('## 今日', '', '```', todayText(s), '```', '')
+    out.push('## 本周', '', ...weekLines(s), '')
+    const value = valueLines(s, lv, plan)
+    if (value.length) out.push('## 订阅价值', '', ...value, '')
     out.push('## 各时段', '', '| 时段 | 费用 | Tokens | 请求 | 活跃天数 |', '|---|---:|---:|---:|---:|')
     out.push(`| 今日 | ${fmtUsd(totalOf(s.cost))} | ${fmtTokens(totalOf(s.tokens))} | ${s.requests} | 1 |`)
     for (const r of s.ranges ?? []) out.push(`| 近 ${r.days} 天 | ${fmtUsd(r.cost)} | ${fmtTokens(r.tokens)} | ${r.requests} | ${r.activeDays} |`)
@@ -2297,7 +2375,8 @@ function reportMd(s: Stats | null, lv: Live | null, list: Call[]): string {
       table('项目', r30.projects)
       table('客户端', r30.clients ?? [])
     }
-    out.push('', '## 生涯', '', `累计 ${fmtTokens(s.life.tokens)} tokens · ≈ ${fmtUsd(s.life.cost)} · ${s.life.requests} 次请求 · 活跃 ${s.life.activeDays} 天 · 最长连续 ${s.life.longestStreak} 天`)
+    out.push('', '## 生涯', '', `累计 ${fmtTokens(s.life.tokens)} tokens · ≈ ${fmtUsd(s.life.cost)} · ${s.life.requests} 次请求 · 活跃 ${s.life.activeDays} 天 · 最长连续 ${s.life.longestStreak} 天 · 当前连续 ${s.life.currentStreak} 天`)
+    if (s.life.best) out.push('', `单日最高 ${fmtTokens(s.life.best.tokens)} tokens（${s.life.best.date}）${s.life.longestTaskMs > 0 ? ` · 最长任务 ${fmtSpan(s.life.longestTaskMs)}${s.life.longestTaskProject ? `（${s.life.longestTaskProject}）` : ''}` : ''}`)
   }
   if (list.length) out.push('', '## 本会话调用', '', '```', callsText(list, 20), '```')
   return out.join('\n') + '\n'
@@ -2325,7 +2404,8 @@ async function saveDownload($: EngineInterface, name: string, text: string): Pro
 }
 
 async function copyReport($: EngineInterface, surface?: string): Promise<string> {
-  const md = reportMd(await read($, stats), forPlan(await read($, live), cleanSettings(await read($, settings)).plan), await read($, calls))
+  const { plan } = cleanSettings(await read($, settings))
+  const md = reportMd(await read($, stats), forPlan(await read($, live), plan), await read($, calls), plan)
   const r = await $.ui.copy(surface ? { text: md, surface: surface as any } : { text: md }).catch(() => ({ isCopied: false }))
   const path = await saveDownload($, `claude-usage-${localDate(new Date())}.md`, md)
   return `${r.isCopied ? '用量报告已复制到剪贴板。' : '没能复制到剪贴板。'}文件：${path}`
@@ -2434,8 +2514,9 @@ const STRIP_CUTS: ((ps: StripPart[]) => StripPart[])[] = [
   ps => ps.map(p => (p.key === 'five_hour' || p.key === 'seven_day') && !p.hot ? { ...p, note: undefined } : p),
   ps => ps.filter(p => p.key !== 'ctx'),
   ps => ps.map(p => (p.key === 'five_hour' || p.key === 'seven_day') ? { ...p, note: undefined } : p),
-  ps => ps.filter(p => p.key !== 'seven_day'),
+  ps => ps.filter(p => p.key !== 'seven_day' || p.hot),
   ps => ps.filter(p => p.key !== 'session'),
+  ps => ps.filter(p => p.key !== 'seven_day'),
 ]
 
 function fitStrip<P extends StripPart>(parts: P[], cols: number, isTerminal: boolean): P[] {
@@ -2580,7 +2661,7 @@ export const register: Register = on => {
         value: `${Math.round(l.percentUsed)}%`,
         color: levelColor(l.percentUsed),
         note: fmtReset(o.left, l.kind),
-        // Projected to run out before the reset: tint the countdown instead of
+        // Projected to run out before the reset: tint the figures instead of
         // adding text, so the strip stays short (the card shows the time).
         hot: o.fullAt !== null,
       })
@@ -2612,7 +2693,7 @@ export const register: Register = on => {
               <Text key={p.key}>
                 {i > 0 ? <Text dimColor> · </Text> : null}
                 {p.label ? <Text dimColor>{p.label} </Text> : null}
-                <Text color={p.color} bold>{p.value}</Text>
+                <Text color={p.hot ? UI.danger : p.color} bold>{p.value}</Text>
                 {p.note ? (p.hot ? <Text color={UI.danger} italic> {p.note}</Text> : <Text dimColor italic> {p.note}</Text>) : null}
               </Text>
             ))}
@@ -2631,10 +2712,10 @@ export const register: Register = on => {
       <Box flexDirection="column" gap={1}>
         {strip}
         {Svg ? (
-          <Svg key="card" width={cardW} source={(prefs.cardStyle === 'slim' ? slimCardSvg : cardSvg)({ s, lv, c, now, width: cardW / zoom, zoom })} alt="本轮最新调用：速度、上下文、缓存命中与额度" />
+          <Svg key="card" width={cardW} source={(prefs.cardStyle === 'slim' ? slimCardSvg : cardSvg)({ s, lv, c, now, width: cardW / zoom, zoom })} alt="最新调用：速度、上下文、缓存命中与额度" />
         ) : (
           <Box key="card" flexDirection="column">
-            {prefs.cardStyle === 'full' && <Text bold>本轮最新调用 {s ? <Text dimColor>· 第 {s.sessionCalls} 次</Text> : null}</Text>}
+            {prefs.cardStyle === 'full' && <Text bold>最新调用 {s ? <Text dimColor>· 第 {s.sessionCalls} 次</Text> : null}</Text>}
             <Text tabular>
               {c?.tokensPerSecond != null ? `${Math.round(c.tokensPerSecond)} tok/s` : '— tok/s'}
               {c?.ttftMs != null ? ` · 首字 ${fmtMs(c.ttftMs)}` : ''}
@@ -2642,11 +2723,14 @@ export const register: Register = on => {
               {' · '}缓存 {hit !== null ? `${Math.round(hit)}%` : '—'}
               {c?.cost != null ? ` · 本次 ${callUsd(c.cost)}` : ''}
             </Text>
-            {limits.map(l => (
-              <Text key={`t-${l.kind}`} color={levelColor(l.percentUsed)} tabular>
-                {l.kind === 'five_hour' ? '5h' : '7d'} {miniBar(l.percentUsed, 12)} {Math.round(l.percentUsed)}% {fmtReset(outlook(l, now).left, l.kind)}
-              </Text>
-            ))}
+            {limits.map(l => {
+              const o = outlook(l, now)
+              return (
+                <Text key={`t-${l.kind}`} color={o.fullAt !== null ? UI.danger : levelColor(l.percentUsed)} tabular>
+                  {l.kind === 'five_hour' ? '5h' : '7d'} {miniBar(l.percentUsed, 12)} {Math.round(l.percentUsed)}% {fmtReset(o.left, l.kind)}{o.fullAt !== null ? ` ⚠ 约 ${fmtWhen(o.fullAt)} 用满` : ''}
+                </Text>
+              )
+            })}
           </Box>
         )}
       </Box>
@@ -2819,10 +2903,11 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
             </Text>
           )}
           {(o.fullAt !== null || o.projected !== null || spend) && (
-            <Text size="footnote" dimColor tabular>
-              {o.fullAt !== null ? <Text color={UI.danger} weight="semibold">⚠ 约 {fmtWhen(o.fullAt)} 用满</Text> : o.projected !== null ? `重置时约 ${Math.round(o.projected)}%` : ''}
-              {spend ? `${o.fullAt !== null || o.projected !== null ? ' · ' : ''}本窗口 ${fmtTokens(spend.tokens)} ≈ ${fmtUsd(spend.cost)}${perPct !== null ? ` · 满额 ≈ ${fmtUsd(perPct * 100)}` : ''}` : ''}
-            </Text>
+            <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+              {o.fullAt !== null ? <Text size="footnote" color={UI.danger} weight="semibold" tabular>⚠ 约 {fmtWhen(o.fullAt)} 用满</Text> : o.projected !== null ? <Text size="footnote" dimColor tabular>重置时约 {Math.round(o.projected)}%</Text> : null}
+              {spend ? <Text size="footnote" dimColor tabular>本窗口 {fmtTokens(spend.tokens)} ≈ {fmtUsd(spend.cost)}</Text> : null}
+              {spend && perPct !== null ? <Text size="footnote" dimColor tabular>满额 ≈ {fmtUsd(perPct * 100)}</Text> : null}
+            </Box>
           )}
         </Box>
       </Box>
@@ -2885,7 +2970,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
   }
 
   // This calendar week, Monday to today, from the daily rows.
-  const weekDay = (new Date(now).getDay() + 6) % 7
+  const weekDay = ((s ? new Date(`${s.date}T12:00:00`) : new Date(now)).getDay() + 6) % 7
   const thisWeek = s ? s.days.slice(-(weekDay + 1)) : []
   const sumOf = (rows: DayRow[]) => {
     const t = zeroT(), c = zeroT()
@@ -2911,11 +2996,10 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
     const main = total.cost - sub.cost
     const pct = (c: number) => (total.cost > 0 ? ` · ${Math.round((c / total.cost) * 100)}%` : '')
     return (
-      <Text key={id} size="footnote" tabular>
-        <Text color={T_FG} weight="semibold">主对话</Text>{` ≈ ${fmtUsd(main)}${pct(main)}`}<Text dimColor>{` · ${(total.requests - sub.requests).toLocaleString()} 次`}</Text>
-        <Text dimColor>{'  |  '}</Text>
-        <Text color={UI.violet} weight="semibold">子代理</Text>{` ≈ ${fmtUsd(sub.cost)}${pct(sub.cost)}`}<Text dimColor>{` · ${sub.requests.toLocaleString()} 次${agents ? `（${agents} 个）` : ''}`}</Text>
-      </Text>
+      <Box key={id} flexDirection="row" columnGap={2} flexWrap="wrap">
+        <Text size="footnote" tabular><Text color={T_FG} weight="semibold">主对话</Text>{` ≈ ${fmtUsd(main)}${pct(main)}`}<Text dimColor>{` · ${(total.requests - sub.requests).toLocaleString()} 次`}</Text></Text>
+        <Text size="footnote" tabular><Text color={UI.violet} weight="semibold">子代理</Text>{` ≈ ${fmtUsd(sub.cost)}${pct(sub.cost)}`}<Text dimColor>{` · ${sub.requests.toLocaleString()} 次${agents ? `（${agents} 个）` : ''}`}</Text></Text>
+      </Box>
     )
   }
   const weekEnd = localDate(new Date(midnight(now) + (6 - weekDay) * DAY + DAY / 2))
@@ -2928,6 +3012,23 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       ))}
     </Box>
   )
+  // Tabs: on desktop each is its name over a line, coloured under the open one;
+  // elsewhere the same buttons as a choice.
+  const tabBar = <V extends string,>(key: string, options: [V, string][], current: V, pick: (v: V) => void) =>
+    e.surface !== 'desktop' ? choices(key, options, current, pick) : (
+      <Box key={key} flexDirection="row" flexWrap="wrap">
+        {options.map(([v, label]) => (
+          <Button key={`${key}-${v}`} label={v === current ? `${label}（当前）` : label} plain onPress={() => pick(v)}>
+            <Box flexDirection="column">
+              <Box paddingX={1}>
+                <Text weight={v === current ? 'bold' : undefined} color={v === current ? ACCENT : undefined} dimColor={v !== current}>{label}</Text>
+              </Box>
+              <Box height={0.3} flexShrink={0} backgroundColor={v === current ? ACCENT : undefined} />
+            </Box>
+          </Button>
+        ))}
+      </Box>
+    )
   // Buttons that each switch one item of a list on or off.
   const toggles = (key: string, options: [string, string][], isOn: (k: string) => boolean, flip: (k: string) => void) => (
     <Box key={key} flexDirection="row" gap={1} flexWrap="wrap">
@@ -2989,7 +3090,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
     >
       <Text size="caption" color={n === rangeDays ? ACCENT : undefined} dimColor={n !== rangeDays} weight={n === rangeDays ? 'semibold' : undefined}>{label}</Text>
       <Text size="heading" weight="bold" color={UI.good} tabular>≈ {fmtUsd(cost)}</Text>
-      <Text size="caption" dimColor tabular>{fmtTokens(tokens)} · {requests} 次</Text>
+      <Text size="caption" dimColor tabular>{fmtTokens(tokens)} · {requests.toLocaleString()} 次</Text>
       {n > 1 ? <Text size="caption" dimColor tabular>日均 ≈ {fmtUsd(cost / Math.max(1, active))} · 活跃 {active} 天</Text> : <Text size="caption" dimColor> </Text>}
     </Box>
   )
@@ -3079,7 +3180,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
           borderStyle="round"
           borderColor={UI.border}
         >
-          <Box flexDirection="row" gap={3} flexWrap="wrap" alignItems="flex-end">
+          <Box flexDirection="row" columnGap={3} rowGap={1} flexWrap="wrap" alignItems="flex-end">
             <Box flexDirection="column">
               <Text size="caption" dimColor>总用量</Text>
               <Text size="title" weight="bold" color={T_FG} tabular>{fmtTokens(todayTokens)}</Text>
@@ -3090,7 +3191,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
             </Box>
             <Box flexDirection="column">
               <Text size="caption" dimColor>本会话</Text>
-              <Text size="heading" weight="semibold" color={UI.violet} tabular>{fmtUsd(s.sessionCost)} · {fmtTokens(s.sessionTokens)}</Text>
+              <Text size="title" weight="bold" color={UI.violet} tabular>≈ {fmtUsd(s.sessionCost)}</Text>
             </Box>
             <Box flexDirection="column">
               {compare('比昨天', yest ? yest.cost : null)}
@@ -3106,6 +3207,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
           {kindLine('kt', s.tokens, s.cost)}
           {s.sub && sourceBlock('src-today', { tokens: todayTokens, cost: todayCost, requests: s.requests }, s.sub, s.sub.agents)}
         </Box>
+        <Text size="caption" dimColor>每小时{prefs.heatMetric === 'tokens' ? ' Tokens' : '费用'}</Text>
         {Svg ? (
           (() => {
             const src = fitChart(chartW, W => hourSvg(todayHours, W, now, prefs.heatMetric === 'tokens' ? 'tokens' : 'cost'))
@@ -3201,7 +3303,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
               {Svg && <Svg source={fitChart(chartW, W => callsSvg(callList, W))} width={chartW} height={drawnH()} alt="本会话每次调用的输出速度与首字延迟" isInteractive />}
               {/* One Box a column, so the columns line up whatever the font makes of CJK. */}
               {listed.length === 0 ? <Text mono dimColor>（没有符合条件的调用）</Text> : (
-                <Box flexDirection="row" columnGap={isNarrow ? 1 : 2} overflowX="scroll">
+                <Box flexDirection="row" columnGap={2} overflowX="scroll">
                   {cols.map(([name, w, get]) => (
                     <Box key={`col-${name}`} flexDirection="column" alignItems={w < 0 ? 'flex-start' : 'flex-end'} flexShrink={0}>
                       <Text mono dimColor>{name}</Text>
@@ -3228,7 +3330,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
           borderStyle="round"
           borderColor={UI.border}
         >
-          <Box flexDirection="row" gap={3} flexWrap="wrap" alignItems="flex-end">
+          <Box flexDirection="row" columnGap={3} rowGap={1} flexWrap="wrap" alignItems="flex-end">
             <Box flexDirection="column">
               <Text size="caption" dimColor>本周总用量</Text>
               <Text size="title" weight="bold" color={T_FG} tabular>{fmtTokens(wk.totalT)}</Text>
@@ -3275,7 +3377,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
         </Box>}
         {rg && rg.activeDays > 0 && (
           <Text size="footnote" dimColor tabular>
-            按{rangeName(rg.days)}推算，每月 ≈ {fmtUsd((rg.cost / rg.activeDays) * 30)}（每天都用）/ ≈ {fmtUsd((rg.cost / rg.days) * 30)}（按实际频率）
+            按{rangeName(rg.days)}推算，每月 ≈ {fmtUsd((rg.cost / rg.activeDays) * 30)}（每天都用）{rg.days === 30 ? '' : ` / ≈ ${fmtUsd((rg.cost / rg.days) * 30)}（按实际频率）`}
           </Text>
         )}
       </Box>
@@ -3288,7 +3390,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       : setRow('s-plan', '订阅方案', '官方月费；Max 原 Max 5x，Ultra 原 Max 20x（没有 5 小时额度）', choices('plan', PLANS, planPrice, v => void changeSettings($, { plan: v }))))}
     <Box flexDirection="row" gap={1} flexWrap="wrap">
       {valueTile('v-full-month', '每月额度用满', fullMonth, times(fullMonth), full7 !== null ? `由周额度推算（×30/7）` : '等待周额度读数')}
-      {valueTile('v-full-week', '每周额度用满', full7, full7 !== null && planPrice > 0 ? `${((full7 / planPrice) * (30 / 7)).toFixed(1)} 倍（折成月）` : null, l7 && s?.spend7d ? `本周已用 ${Math.round(l7.percentUsed)}% ≈ ${fmtUsd(s.spend7d.cost)}` : '等待周额度读数')}
+      {valueTile('v-full-week', '每周额度用满', full7, null, l7 && s?.spend7d ? `本周已用 ${Math.round(l7.percentUsed)}% ≈ ${fmtUsd(s.spend7d.cost)}` : '等待周额度读数')}
       {planPrice !== ULTRA && valueTile('v-full-5h', '5 小时额度用满', full5, null, l5 && s?.spend5h ? `本窗口已用 ${Math.round(l5.percentUsed)}% ≈ ${fmtUsd(s.spend5h.cost)}` : '等待 5 小时额度读数')}
     </Box>
     <Text size="footnote" dimColor>
@@ -3398,7 +3500,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
     ),
     trend: () => (
       <Box flexDirection="column" gap={1}>
-        {section(`每日趋势 · ${rangeName(rangeDays)}`, rg ? `合计 ≈ ${fmtUsd(rg.cost)} · 活跃 ${rg.activeDays} 天` : undefined)}
+        {section(`每日趋势 · ${rangeName(rangeDays)}`, rg ? `虚线为日均 ≈ ${fmtUsd(rg.cost / Math.max(1, rg.activeDays))} · 活跃 ${rg.activeDays} 天` : undefined)}
         {Svg ? (
           <Box flexDirection="column" gap={1}>
             {(() => {
@@ -3422,8 +3524,15 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
         )}
       </Box>
     ),
-    rank: () => (
+    rank: () => {
+      // Wide enough: projects on the left, models and clients on the right.
+      const isTwo = !!Svg && chartW >= 760
+      const rankW = isTwo ? Math.floor(chartW * 0.48) : chartW
+      return (
       <Box flexDirection="column" gap={1}>
+        {rg?.sub && sourceBlock('src-range', rg, rg.sub, rg.sub.agents)}
+        <Box flexDirection={isTwo ? 'row' : 'column'} gap={1} justifyContent={isTwo ? 'space-between' : undefined} alignItems={isTwo ? 'flex-start' : undefined}>
+        <Box flexDirection="column" gap={1} width={isTwo ? '48%' : undefined}>
         {section(`项目排行 · ${rangeName(rangeDays)}`, `${projects.length} 个项目`)}
         {projects.length === 0 ? (
           <Text dimColor>这段时间还没有用量。</Text>
@@ -3441,10 +3550,10 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                   { label: '会话', value: `${p.sessions} 个` },
                 ],
               })),
-              chartW,
+              rankW,
               ACCENT,
             ).map((c, i) => (
-              <Svg key={`rank-${i}`} source={c.src} width={chartW} height={c.h} alt={`${rangeName(rangeDays)}各项目的 API 等值费用排行`} isInteractive />
+              <Svg key={`rank-${i}`} source={c.src} width={rankW} height={c.h} alt={`${rangeName(rangeDays)}各项目的 API 等值费用排行`} isInteractive />
             ))}
           </Box>
         ) : (
@@ -3457,40 +3566,8 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
             ))}
           </Box>
         )}
-
-        {rg?.sub && sourceBlock('src-range', rg, rg.sub, rg.sub.agents)}
-
-        {rg?.clients && rg.clients.length > 0 && section(`客户端 · ${rangeName(rangeDays)}`)}
-        {!rg?.clients?.length ? null : Svg ? (
-          <Box flexDirection="column">
-            {rankCharts(
-              rg.clients.map(c => ({
-                name: c.name,
-                cost: c.cost,
-                tokens: c.tokens,
-                tip: [
-                  { label: 'Tokens', value: fmtTokens(c.tokens) },
-                  { label: '请求', value: `${c.requests} 次` },
-                  { label: '每次请求', value: c.requests ? `≈ ${fmtUsd(c.cost / c.requests)}` : '—' },
-                ],
-              })),
-              chartW,
-              UI.cache,
-            ).map((c, i) => (
-              <Svg key={`cli-${i}`} source={c.src} width={chartW} height={c.h} alt={`${rangeName(rangeDays)}各客户端的 API 等值费用`} isInteractive />
-            ))}
-          </Box>
-        ) : (
-          <Box flexDirection="column">
-            {rg.clients.map(c => (
-              <Box key={`c-${c.name}`} flexDirection="row" justifyContent="space-between">
-                <Text>{c.name}</Text>
-                <Text tabular>{c.requests} 次 · {fmtTokens(c.tokens)} · <Text color={UI.good} bold>{fmtUsd(c.cost)}</Text></Text>
-              </Box>
-            ))}
-          </Box>
-        )}
-
+        </Box>
+        <Box flexDirection="column" gap={1} width={isTwo ? '48%' : undefined}>
         {section(`模型 · ${rangeName(rangeDays)}`)}
         {models.length === 0 ? (
           <Text dimColor>这段时间还没有用量。</Text>
@@ -3510,10 +3587,10 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                 ],
                 note: m.isPriced ? undefined : '未知模型，按 Opus 5.5 标价估算',
               })),
-              chartW,
+              rankW,
               UI.model,
             ).map((c, i) => (
-              <Svg key={`rank-${i}`} source={c.src} width={chartW} height={c.h} alt={`${rangeName(rangeDays)}各模型的 API 等值费用`} isInteractive />
+              <Svg key={`rank-${i}`} source={c.src} width={rankW} height={c.h} alt={`${rangeName(rangeDays)}各模型的 API 等值费用`} isInteractive />
             ))}
           </Box>
         ) : (
@@ -3526,8 +3603,41 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
             ))}
           </Box>
         )}
+        {rg?.clients && rg.clients.length > 0 && section(`客户端 · ${rangeName(rangeDays)}`)}
+        {!rg?.clients?.length ? null : Svg ? (
+          <Box flexDirection="column">
+            {rankCharts(
+              rg.clients.map(c => ({
+                name: c.name,
+                cost: c.cost,
+                tokens: c.tokens,
+                tip: [
+                  { label: 'Tokens', value: fmtTokens(c.tokens) },
+                  { label: '请求', value: `${c.requests} 次` },
+                  { label: '每次请求', value: c.requests ? `≈ ${fmtUsd(c.cost / c.requests)}` : '—' },
+                ],
+              })),
+              rankW,
+              UI.cache,
+            ).map((c, i) => (
+              <Svg key={`cli-${i}`} source={c.src} width={rankW} height={c.h} alt={`${rangeName(rangeDays)}各客户端的 API 等值费用`} isInteractive />
+            ))}
+          </Box>
+        ) : (
+          <Box flexDirection="column">
+            {rg.clients.map(c => (
+              <Box key={`c-${c.name}`} flexDirection="row" justifyContent="space-between">
+                <Text>{c.name}</Text>
+                <Text tabular>{c.requests} 次 · {fmtTokens(c.tokens)} · <Text color={UI.good} bold>{fmtUsd(c.cost)}</Text></Text>
+              </Box>
+            ))}
+          </Box>
+        )}
+        </Box>
+        </Box>
       </Box>
-    ),
+      )
+    },
   }
   // The range switch stands above whichever of the trend and rankings comes first.
   const rangeBar = (
@@ -3571,25 +3681,19 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
             <Button key="h-full" label="全屏" onPress={() => $.ui.open({ id: PANE_FULL, title: TITLE, placement: 'full', closeOnEscape: true })} />
           )}
           <Button key="h-mini" label="小窗" onPress={() => $.ui.open({ id: PANE_MINI, title: 'Claude 用量 · 小窗', placement: 'widget' })} />
-          <Button key="h-refresh" label="刷新" onPress={() => void refresh($).catch(() => {})} />
+          <Button key="h-refresh" label="刷新" onPress={() => void refresh($, true).catch(() => {})} />
         </Box>
       </Box>
       )}
       {!isRow && (
-        <Box flexDirection="row" gap={1} flexWrap="wrap">
-          {choices('page', PAGES.map(([k, name]) => [k, name] as [Settings['page'], string]), prefs.page, v => void changeSettings($, { page: v }))}
-        </Box>
+        tabBar('page', PAGES.map(([k, name]) => [k, name] as [Settings['page'], string]), prefs.page, v => void changeSettings($, { page: v }))
       )}
       {page === 'settings' && (
       <Box flexDirection="column" gap={1} paddingX={isRich ? 2 : 1} paddingY={isRich ? 1 : 0} borderStyle="round" borderColor={UI.border}>
-        <Box flexDirection="row" gap={1} flexWrap="wrap">
-          {choices('stab', SETTINGS_TABS, prefs.settingsTab, v => void changeSettings($, { settingsTab: v }))}
-        </Box>
+        {tabBar('stab', SETTINGS_TABS, prefs.settingsTab, v => void changeSettings($, { settingsTab: v }))}
         {prefs.settingsTab === 'general' && (
           <Box flexDirection="column" gap={1}>
             {setRow('s-open', '启动时打开详情', '新会话开始时自动打开这个面板', choices('open', [[true, '开'], [false, '关']] as [boolean, string][], prefs.openOnStart, v => void changeSettings($, { openOnStart: v })))}
-            {setRow('s-alerts', '额度提醒', '额度用到所选百分比时各提醒一次', toggles('alerts', ALERT_STEPS.map(n => [String(n), `${n}%`] as [string, string]), k => prefs.alerts.includes(Number(k)), k => void changeSettings($, { alerts: prefs.alerts.includes(Number(k)) ? prefs.alerts.filter(n => n !== Number(k)) : [...prefs.alerts, Number(k)] })))}
-            {setRow('s-notify', '系统通知', '提醒时同时发系统通知', choices('notify', [[true, '开'], [false, '关']] as [boolean, string][], prefs.notify, v => void changeSettings($, { notify: v })))}
             {setRow('s-export', '导出', '复制 Markdown 报告 · 每日用量存成 CSV（也可用 /tokens report、/tokens csv）', (
               <Box key="export" flexDirection="row" gap={1} flexWrap="wrap">
                 <Button key="h-report" label="复制报告" onPress={() => void copyReport($, e.surface).then(t => $.ui.toast(t)).catch(() => {})} />
@@ -3599,17 +3703,26 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
             {setRow('s-extras', '其他显示位置', EXTRAS.map(([, name, hint]) => `${name}：${hint}`).join(' · '), toggles('extras', EXTRAS.map(([k, name]) => [k, name] as [string, string]), k => prefs.extras.includes(k), k => void changeSettings($, { extras: toggleIn(prefs.extras, k) }).then(() => pinStatus($, s, lv))))}
           </Box>
         )}
+        {prefs.settingsTab === 'alerts' && (
+          <Box flexDirection="column" gap={1}>
+            {setRow('s-alerts', '额度提醒', '额度用到所选百分比时各提醒一次', toggles('alerts', ALERT_STEPS.map(n => [String(n), `${n}%`] as [string, string]), k => prefs.alerts.includes(Number(k)), k => void changeSettings($, { alerts: prefs.alerts.includes(Number(k)) ? prefs.alerts.filter(n => n !== Number(k)) : [...prefs.alerts, Number(k)] })))}
+            {setRow('s-notify', '系统通知', '提醒时同时发系统通知', choices('notify', [[true, '开'], [false, '关']] as [boolean, string][], prefs.notify, v => void changeSettings($, { notify: v })))}
+          </Box>
+        )}
         {prefs.settingsTab === 'card' && (
           <Box flexDirection="column" gap={1}>
             {setRow('s-band', '卡片与状态条', '关闭后用 /tokens 打开面板', choices('band', [[true, '开'], [false, '关']] as [boolean, string][], prefs.showBand, v => void changeSettings($, { showBand: v })))}
             {setRow('s-card', '卡片样式', '完整，或只有一行指标', choices('cardst', CARD_STYLES, prefs.cardStyle, v => void changeSettings($, { cardStyle: v })))}
+          </Box>
+        )}
+        {prefs.settingsTab === 'strip' && (
+          <Box flexDirection="column" gap={1}>
             {setRow('s-strip', '状态条费用', '状态条显示哪段时间的费用', choices('strip', STRIP_PERIODS.map(n => [n, STRIP_LABEL[n]!] as [number, string]), prefs.stripPeriod, v => void changeSettings($, { stripPeriod: v })))}
             {setRow('s-items', '状态条项目', '收起时显示的指标（太窄会自动省略）', toggles('items', STRIP_ITEMS, k => prefs.stripItems.includes(k), k => void changeSettings($, { stripItems: toggleIn(prefs.stripItems, k) })))}
           </Box>
         )}
         {prefs.settingsTab === 'pane' && (
           <Box flexDirection="column" gap={1}>
-            {setRow('s-layout', '面板布局', layoutOf(prefs) ? '套用一组区块与顺序，之后仍可逐个调整' : '当前：自定义（点一个可重置）', choices('layout', LAYOUTS.map(([k, name]) => [k, name] as [string, string]), layoutOf(prefs), v => void changeSettings($, layoutPatch(v))))}
             {setRow('s-limit', '额度样式', '详情面板里额度的画法', choices('limitst', LIMIT_STYLES, prefs.limitStyle, v => void changeSettings($, { limitStyle: v })))}
             {setRow('s-heat', '热力图', '一格的跨度 · 颜色代表什么', (
               <Box key="heat-both" flexDirection="row" gap={2} flexWrap="wrap">
@@ -3617,30 +3730,30 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
                 {choices('heat', [['tokens', 'Tokens'], ['cost', '费用']] as ['tokens' | 'cost', string][], prefs.heatMetric, v => void changeSettings($, { heatMetric: v }))}
               </Box>
             ))}
-            {setRow('s-order', '区块与顺序', '显示哪些区块，以及它们的上下顺序', <Button key="order-fold" label={prefs.orderOpen ? '收起 ⌃' : '调整 ⌄'} onPress={() => void changeSettings($, { orderOpen: !prefs.orderOpen })} />)}
-            {prefs.orderOpen && (
-              <Box flexDirection="column">
-                {prefs.order.map((k, i) => {
-                  const name = SECTIONS.find(([key]) => key === k)?.[1] ?? k
-                  return (
-                    <Box key={`ord-${k}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-                      <Button key={`sections-${k}`} label={shows(k) ? `● ${name}` : `○ ${name}`} onPress={() => void changeSettings($, { hidden: toggleIn(prefs.hidden, k) })} />
-                      <Box flexDirection="row" gap={1}>
-                        {i > 0 && <Button key={`up-${k}`} label="↑" onPress={() => void changeSettings($, { order: moveKey(prefs.order, k, -1) })} />}
-                        {i < prefs.order.length - 1 && <Button key={`down-${k}`} label="↓" onPress={() => void changeSettings($, { order: moveKey(prefs.order, k, 1) })} />}
-                      </Box>
-                    </Box>
-                  )
-                })}
-              </Box>
-            )}
+          </Box>
+        )}
+        {prefs.settingsTab === 'order' && (
+          <Box flexDirection="column" gap={1}>
+            {setRow('s-layout', '面板布局', layoutOf(prefs) ? '套用一组区块与顺序，之后仍可逐个调整' : '当前：自定义（点一个可重置）', choices('layout', LAYOUTS.map(([k, name]) => [k, name] as [string, string]), layoutOf(prefs), v => void changeSettings($, layoutPatch(v))))}
+            <Text size="caption" dimColor>● 显示 · ○ 隐藏 · ↑↓ 调整顺序</Text>
+            <Box flexDirection="column">
+              {prefs.order.map(k => (
+                <Box key={`ord-${k}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+                  <Button key={`sections-${k}`} label={`${shows(k) ? '●' : '○'} ${SECTIONS.find(([key]) => key === k)?.[1] ?? k}`} onPress={() => void changeSettings($, { hidden: toggleIn(prefs.hidden, k) })} />
+                  <Box flexDirection="row" gap={1}>
+                    <Button key={`up-${k}`} label="↑" dimColor={k === prefs.order[0]} onPress={() => void changeSettings($, { order: moveKey(prefs.order, k, -1) })} />
+                    <Button key={`down-${k}`} label="↓" dimColor={k === prefs.order[prefs.order.length - 1]} onPress={() => void changeSettings($, { order: moveKey(prefs.order, k, 1) })} />
+                  </Box>
+                </Box>
+              ))}
+            </Box>
           </Box>
         )}
       </Box>
       )}
 
       {body}
-      {page !== 'settings' && visible.length === 0 && <Text dimColor>这一页的区块都隐藏了，可在「设置 → 面板」里打开。</Text>}
+      {page !== 'settings' && visible.length === 0 && <Text dimColor>这一页的区块都隐藏了，可在「设置 → 布局」里打开。</Text>}
       {s === null ? (
         <Text dimColor>正在统计近 3 个月用量…（首次需要读取全部会话记录）</Text>
       ) : (
@@ -3651,7 +3764,8 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
               {models.some(m => !m.isPriced) ? ' · * 未知模型按 Opus 5.5 计' : ''}
             </Text>
           </Box>
-          {s.error && <Text color={UI.danger}>出错：{s.error}</Text>}
+          {s.error && <Text color={UI.danger}>{s.error}</Text>}
+          {s.skipped && <Text size="caption" dimColor>{s.skipped}</Text>}
         </Box>
       )}
     </Box>
