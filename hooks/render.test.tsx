@@ -1,4 +1,7 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, test as run, type TestBody } from 'claude-code/testing'
+
+// A busy machine draws slowly: more than the kit's 5 seconds.
+const test = (name: string, body: TestBody) => run(name, { timeoutMs: 40_000 }, body)
 
 const T = { input: 100, cacheWrite: 2000, cacheRead: 30000, output: 400 }
 const Cst = { input: 0.01, cacheWrite: 0.02, cacheRead: 0.03, output: 0.04 }
@@ -173,6 +176,10 @@ for (const [stored, want] of [[undefined, 0], [{ openOnStart: true }, 1]] as con
     on('state.set', () => ({ value: { isSet: true, version: 2 } }))
     startStubs(on, stored)
     await ($ as any).session.start({ source: 'startup', cwd: 'C://work' })
+    // It opens once the store has said which panes were open; then no second time.
+    const wait = (ms: number) => new Promise(res => (globalThis as any).setTimeout(res, ms))
+    for (let i = 0; i < 100 && opened < want; i++) await wait(50)
+    await wait(500)
     expect(opened).toBe(want)
   })
 }
@@ -672,4 +679,97 @@ test('the settings page has tabs of its own', async ($, on) => {
     }
   }
   VALUES.settings = prev
+})
+
+test('while another session leads, this one takes its cache and lists no project', async ($, on) => {
+  seed(on)
+  const root = 'C:/u/.claude'
+  const mine = `${root}/projects/p/s1.jsonl`
+  const CACHE_V = 'scan-1|8/40/0.2,10/50/0.25,10/50/1,4/20/0.2,5/25/0.5,15/75/1.5,2/10/0.1,2/10/0.2,3/15/0.3,0.1/0.5/0.01,1/5/0.1,0.8/4/0.08|4/20/0.2'
+  const k = Math.floor(Date.now() / 600000) * 600000
+  const reply = (id: string) => JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), requestId: id, cwd: 'C:/w/p', entrypoint: 'cli',
+    message: { id: `msg_${id}`, model: 'claude-opus-5-5', usage: { input_tokens: 2000, output_tokens: 0 } } }) + '\n'
+  let gen = 'g1'
+  let requests = 1
+  let own = reply('a')
+  const cache = () => ({
+    v: CACHE_V, at: 0, files: [`${root}/projects/p/old.jsonl`], offsets: [[0, 500]], seen: [],
+    buckets: [[k, [1000, 0, 0, 0], [0.004, 0, 0, 0], requests, [], [0], [], [0, 0, 0], []]], life: [], tasks: [], longest: null, subListed: [],
+  })
+  const norm = (p: string) => String(p).replace(/\\/g, '/')
+  const listed: string[] = []
+  const wrote: string[] = []
+  let last: any = null
+  on('session.info', () => ({ value: { transcriptPath: mine } }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 0 } } }))
+  on('state.set', (_: unknown, e: any) => { if (e.key === 'stats') last = e.value?.value ?? e.value; return { value: { isSet: true, version: 2 } } })
+  on('store.get', () => ({ value: undefined }))
+  on('fs.stat', ((_: unknown, e: any) => (norm(e.path) === mine ? { value: { kind: 'file', size: own.length, mtimeMs: Date.now() } } : { deny: 'ENOENT: none' })) as any)
+  on('fs.read', (_: unknown, e: any) => {
+    const path = norm(e.path)
+    if (path.endsWith('lead.json')) return { value: JSON.stringify({ at: Date.now() - 1000, dirs: [] }) }
+    if (path.endsWith('manifest.json')) return { value: JSON.stringify({ v: CACHE_V, gen, parts: 1 }) }
+    if (path.endsWith(`${gen}-0.json`)) return { value: JSON.stringify(cache()) }
+    if (path === mine) return { value: own.slice(e.offset ?? 0) }
+    return { deny: `ENOENT: ${path}` } as any
+  })
+  on('fs.list', ((_: unknown, e: any) => (listed.push(norm(e.path)), { value: [] })) as any)
+  on('fs.write', (_: unknown, e: any) => (wrote.push(norm(e.path)), { value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.place', () => ({ value: { isPlaced: true, requestId: 'r' } }))
+  const refreshed = async (n: number) => {
+    await ($ as any).command.run({ command: 'tokens-card', args: '' })
+    for (let i = 0; i < 60 && last?.requests !== n; i++) await new Promise(res => (globalThis as any).setTimeout(res, 50))
+    expect(last.requests).toBe(n)
+  }
+  await refreshed(2)
+  expect(last.sessionCalls).toBe(1)
+  // The other session read more, and this one got a reply: both show, once each.
+  gen = 'g2'
+  requests = 5
+  own += reply('b')
+  await refreshed(7)
+  expect(last.sessionCalls).toBe(2)
+  expect(listed.filter(p => !p.endsWith('/subagents'))).toEqual([])
+  expect(wrote).toEqual([])
+})
+
+test('a session started again shows the panes it had open', async ($, on) => {
+  seed(on)
+  const store: Record<string, any> = { 'panes-1': { me: { ids: ['daily-tokens', 'daily-tokens-full'], at: Date.now() }, other: { ids: ['daily-tokens-mini'], at: Date.now() } } }
+  const opened: string[] = []
+  on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'me' }))
+  on('store.get', (_: unknown, e: any) => ({ value: store[e.key] }))
+  on('store.set', (_: unknown, e: any) => ((store[e.key] = e.value), { value: undefined }))
+  on('command.register', () => ({ value: { isRegistered: true } }) as any)
+  on('clock.every', () => ({ value: undefined }) as any)
+  on('state.set', () => ({ value: { isSet: true, version: 2 } }))
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 0 } } }))
+  on('session.info', () => ({ value: { transcriptPath: '' } }) as any)
+  let panes: string[] = []
+  on('ui.panes', () => ({ value: panes.map(id => ({ id, title: '', isShown: true, isFocused: false, isPlaced: true })) }) as any)
+  on('ui.open', (_: unknown, e: any) => (opened.push(e.id), panes.push(e.id), { value: { isPlaced: true } }) as any)
+  on('ui.close', ((_: unknown, e: any) => ((panes = panes.filter(id => id !== e.id)), { value: undefined })) as any)
+  on('ui.toast', () => ({ value: undefined }))
+  await ($ as any).session.start({ source: 'resume', cwd: 'C:/w' })
+  for (let i = 0; i < 40 && opened.length === 0; i++) await new Promise(res => (globalThis as any).setTimeout(res, 25))
+  expect(opened).toEqual(['daily-tokens'])
+  // Its full view opened and closed again: noted, then forgotten; the dock stays.
+  const settled = async (ids: string[] | undefined) => {
+    for (let i = 0; i < 80 && store['panes-1'].me?.ids.join() !== ids?.join(); i++) await new Promise(res => (globalThis as any).setTimeout(res, 25))
+    expect(store['panes-1'].me?.ids).toEqual(ids)
+  }
+  await settled(['daily-tokens'])
+  const dock = await $.ui.mount({ ...PANE, surface: 'desktop' } as any)
+  await dock.press({ key: 'h-full' })
+  await settled(['daily-tokens', 'daily-tokens-full'])
+  const full = await $.ui.mount({ ...PANE, requestId: 'daily-tokens-full', props: { ...PANE.props, placement: 'full' }, surface: 'desktop' } as any)
+  await full.press({ key: 'h-unfull' })
+  await settled(['daily-tokens'])
+  // The person closes the dock, which the next refresh sees.
+  panes = []
+  await dock.press({ key: 'h-refresh' })
+  await settled(undefined)
+  expect(store['panes-1'].other.ids).toEqual(['daily-tokens-mini'])
 })

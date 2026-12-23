@@ -165,6 +165,10 @@ const LIFE_WEEKS = 53 // the lifetime activity grid: this week and the 52 before
 const TASK_GAP = 30 * 60 * 1000 // a quiet spell this long ends a task
 const SCAN_PARALLEL = 6 // files read, or folders listed, at once
 const RELIST_EVERY = 10 * 60 * 1000 // an idle project's folder
+const LEAD_EVERY = 60_000 // how often one of the open sessions lists the projects
+const IDLE_AFTER = 10 * 60 * 1000 // a session nobody used for this long
+const IDLE_EVERY = 5 * 60 * 1000 // refreshes itself this often
+const PANES_KEY = 'panes-1'
 
 const zeroT = (): TokenCounts => ({ input: 0, cacheWrite: 0, cacheRead: 0, output: 0 })
 
@@ -609,18 +613,25 @@ function loadState(o: any, horizon: number): boolean {
   return true
 }
 
-// Reads the newest whole cache generation into `state`; true when it did.
-async function loadCache($: EngineInterface, root: string, horizon: number): Promise<boolean> {
+// Reads the newest whole cache generation into `state`, unless `state` holds it
+// already; true when it did. This session's own files (`mine`) go on from where
+// both the cache and this session have read them, so its totals miss nothing:
+// a reply read twice is counted once.
+async function loadCache($: EngineInterface, root: string, horizon: number, mine: string): Promise<boolean> {
   const dir = `${root}/daily-tokens-cache`
   try {
     const manifest = JSON.parse(await $.fs.read(`${dir}/manifest.json`)) as { v?: unknown; gen?: unknown; parts?: unknown }
     if (manifest.v !== CACHE_V || typeof manifest.gen !== 'string' || !/^[a-z0-9]{1,20}$/.test(manifest.gen)) return false
     const parts = manifest.parts
-    if (!isNum(parts) || parts < 1 || parts > CACHE_MAX_PARTS) return false
+    if (!isNum(parts) || parts < 1 || parts > CACHE_MAX_PARTS || manifest.gen === cacheGen) return false
     let text = ''
     for (let i = 0; i < parts; i++) text += await $.fs.read(`${dir}/${manifest.gen}-${i}.json`)
+    const had = state.offsets
+    if (!loadState(JSON.parse(text), horizon)) return false
     cacheGen = manifest.gen
-    return loadState(JSON.parse(text), horizon)
+    for (const [f, at] of [...state.offsets]) if (f === `${mine}.jsonl` || f.startsWith(`${mine}/`)) state.offsets.set(f, Math.min(at, had.get(f) ?? 0))
+    state.subListed.delete(mine)
+    return true
   } catch {
     return false // none yet, a part another session removed, or not whole
   }
@@ -634,7 +645,7 @@ async function saveCache($: EngineInterface, root: string): Promise<void> {
   if (cacheSavedAt > 0) {
     try {
       const { mtimeMs } = await $.fs.stat(`${dir}/manifest.json`)
-      if (now - mtimeMs >= 0 && now - mtimeMs < CACHE_EVERY) return
+      if (now - mtimeMs >= 0 && now - mtimeMs < CACHE_EVERY / 2) return
     } catch {}
   }
   cacheSavedAt = now
@@ -986,6 +997,7 @@ async function loadSettings($: EngineInterface): Promise<Settings> {
 }
 
 async function changeSettings($: EngineInterface, patch: Partial<Settings>): Promise<void> {
+  activeAt = Date.now()
   const next = cleanSettings({ ...cleanSettings(await read($, settings)), ...patch })
   await update($, settings, () => next)
   try { await $.store.set(SETTINGS_KEY, next) } catch {}
@@ -1052,11 +1064,103 @@ const listedDirs = new Map<string, { at: number; mtimeMs: number; newest: number
 let refreshEndedAt = 0
 let refreshMs = 0
 
-// The timer's refresh: on a busy machine a scan takes long, and every open
-// session runs one, so it rests five times as long as the last one took.
+let activeAt = Date.now() // the person's last turn or press here
+
+// The timer's refresh. On a busy machine a scan takes long, so it rests five
+// times as long as the last one took; a session left alone, or drawn nowhere,
+// refreshes only now and then.
 async function tick($: EngineInterface): Promise<void> {
-  if (Date.now() - refreshEndedAt < refreshMs * 5) return
+  const now = Date.now()
+  const rested = now - refreshEndedAt
+  if (rested < refreshMs * 5) return
+  if (rested < IDLE_EVERY) {
+    if (now - activeAt > IDLE_AFTER) return
+    let isDrawn = true
+    try { isDrawn = (await $.session.surfaces()).length > 0 } catch {}
+    if (!isDrawn) return
+  }
   await refresh($)
+}
+
+// Every open session would list the same folders: one of them does it for all,
+// once in LEAD_EVERY, and leaves a note of when and what it saw. The others
+// take its cache. True when this session is the one.
+async function takeLead($: EngineInterface, root: string, now: number): Promise<boolean> {
+  try {
+    const note = JSON.parse(await $.fs.read(`${root}/daily-tokens-cache/lead.json`)) as { at?: unknown; dirs?: unknown }
+    if (isNum(note.at) && now >= note.at && now - note.at < LEAD_EVERY) return false
+    for (const d of arr(note.dirs)) {
+      const [name, at, mtimeMs, newest] = arr(d)
+      if (isStr(name) && isNum(at) && isNum(mtimeMs) && isNum(newest) && at <= now && at > (listedDirs.get(name)?.at ?? 0)) listedDirs.set(name, { at, mtimeMs, newest })
+    }
+  } catch {} // no note yet, or one half written
+  await leaveNote($, root, now)
+  return true
+}
+
+async function leaveNote($: EngineInterface, root: string, at: number): Promise<void> {
+  const dirs = [...listedDirs].map(([name, d]) => [name, d.at, d.mtimeMs, d.newest])
+  try { await $.fs.write(`${root}/daily-tokens-cache/lead.json`, asciiJson({ at, dirs })) } catch {}
+}
+
+// Whether something on screen shows the context's parts, whose estimate costs
+// the engine half a second.
+async function wantsParts($: EngineInterface): Promise<boolean> {
+  if (cleanSettings(await read($, settings)).hidden.includes('context')) return false
+  try { return latestCard !== null || (await $.ui.panes()).length > 0 } catch { return true }
+}
+
+// Which panes each session has open, so a session started again shows them
+// again. The engine's own list is what counts: it knows of the person's close,
+// and a session's end stops this module before the list empties.
+type OpenPanes = Record<string, { ids: string[]; at: number }>
+
+async function openPanes($: EngineInterface): Promise<string[]> {
+  try {
+    const all = (await $.store.get(PANES_KEY)) as OpenPanes | undefined
+    const ids = all?.[await $.session.id()]?.ids
+    return Array.isArray(ids) ? ids.filter(id => PANE_IDS.includes(id)) : []
+  } catch {
+    return []
+  }
+}
+
+let isRestored = false // before that the list is empty only because nothing opened yet
+
+async function notePanes($: EngineInterface): Promise<void> {
+  if (!isRestored) return
+  try {
+    const open = new Set((await $.ui.panes()).map(p => p.id))
+    const ids = PANE_IDS.filter(id => open.has(id))
+    if (ids.join() === (await openPanes($)).join()) return
+    const sid = await $.session.id()
+    const now = Date.now()
+    const all = ((await $.store.get(PANES_KEY)) ?? {}) as OpenPanes
+    const rows = Object.entries(all).filter(([id, v]) => id !== sid && isNum(v?.at) && now - v.at < 30 * DAY)
+    if (ids.length > 0) rows.push([sid, { ids, at: now }])
+    await $.store.set(PANES_KEY, Object.fromEntries(rows.sort((x, y) => y[1].at - x[1].at).slice(0, 60)))
+  } catch {} // another session holds the store: the next refresh notes it
+}
+
+// A full view comes back as the dock: only a press can open one.
+async function restorePanes($: EngineInterface, isDockWanted: boolean): Promise<void> {
+  const had = await openPanes($)
+  try {
+    if (isDockWanted || had.includes(PANE) || had.includes(PANE_FULL)) await openPane($, PANE)
+    if (had.includes(PANE_MINI)) await openPane($, PANE_MINI)
+  } finally {
+    isRestored = true
+  }
+  await notePanes($)
+}
+
+async function openPane($: EngineInterface, id: string): Promise<void> {
+  if (id === PANE_FULL) await $.ui.open({ id, title: TITLE, placement: 'full', closeOnEscape: true })
+  else if (id === PANE_MINI) await $.ui.open({ id, title: 'Claude 用量 · 小窗', placement: 'widget' })
+  else await $.ui.open({ id, title: TITLE })
+  activeAt = Date.now()
+  await notePanes($)
+  void refresh($).catch(() => {})
 }
 
 async function refresh($: EngineInterface, force = false): Promise<void> {
@@ -1065,7 +1169,7 @@ async function refresh($: EngineInterface, force = false): Promise<void> {
   const startedAt = Date.now()
   // Read alongside: right after a start it can take seconds, and the cached
   // figures should not wait for it.
-  const reading = refreshLive($, true, force).catch(() => null)
+  const reading = wantsParts($).then(isWanted => refreshLive($, isWanted, force)).catch(() => null)
   let lv: Live | null = null
   try {
     const now = Date.now()
@@ -1080,12 +1184,10 @@ async function refresh($: EngineInterface, force = false): Promise<void> {
       return
     }
     const mine = transcriptPath.replace(/\\/g, '/').replace(/\.jsonl$/, '')
-    // A new session or a reload: start from the cache when there is one. This
-    // session's own files are read again, for its totals (their replies are
-    // already seen, so nothing counts twice).
-    if (state.offsets.size === 0 && await loadCache($, root, horizon)) {
-      for (const f of [...state.offsets.keys()]) if (f === `${mine}.jsonl` || f.startsWith(`${mine}/`)) state.offsets.delete(f)
-      state.subListed.delete(mine)
+    // A new session or a reload starts from the cache; later on this takes in
+    // what the session in the lead has read since.
+    const isNew = state.offsets.size === 0
+    if (await loadCache($, root, horizon, mine) && isNew) {
       const seen = await read($, live)
       await update($, stats, () => snapshot(seen, null))
     }
@@ -1093,16 +1195,23 @@ async function refresh($: EngineInterface, force = false): Promise<void> {
 
     // This session's own files come first: its figures should not wait for
     // every project to be listed.
-    if (!state.offsets.has(`${mine}.jsonl`)) {
-      try {
-        const own = [{ path: `${mine}.jsonl`, size: (await $.fs.stat(`${mine}.jsonl`)).size }, ...await listJsonl($, `${mine}/subagents`, 0)]
-        await inParallel(own, SCAN_PARALLEL, f => scanFile($, f.path, f.size, true, horizon))
+    try {
+      const own = [{ path: `${mine}.jsonl`, size: (await $.fs.stat(`${mine}.jsonl`)).size }, ...await listJsonl($, `${mine}/subagents`, 0)]
+      await inParallel(own.filter(f => f.size !== state.offsets.get(f.path)), SCAN_PARALLEL, f => scanFile($, f.path, f.size, true, horizon))
+      if (isNew) {
         const seen = await read($, live)
         await update($, stats, () => snapshot(seen, null))
-      } catch {} // the listing below tries again
-    }
+      }
+    } catch {} // not written yet, or held: the next refresh tries again
 
     lv = await reading
+    const isLead = await takeLead($, root, now)
+    if (!isLead && !isFirst && !force) {
+      const snap = snapshot(lv, null)
+      await publish($, snap)
+      await pinStatus($, snap, lv)
+      return
+    }
     // Only files that grew since the last scan, newest first, so today's
     // figures arrive before the lifetime totals finish on a first scan.
     type Job = { path: string; size: number; mtimeMs: number; isMine: boolean }
@@ -1161,6 +1270,7 @@ async function refresh($: EngineInterface, force = false): Promise<void> {
         await update($, stats, () => snapshot(lv, null))
       }
     })
+    await leaveNote($, root, now)
     const skipped = failed.length > 0 ? `${failed.length} 个会话文件这次没读到（${[...new Set(failed)].slice(0, 2).join('、')}），下次刷新会重试` : null
     const snap: Stats = { ...snapshot(lv, null), skipped }
     await publish($, snap, force)
@@ -1173,6 +1283,7 @@ async function refresh($: EngineInterface, force = false): Promise<void> {
     await publish($, snapshot(lv, `统计失败：${whyFailed(err)}`), force)
   } finally {
     busy = false
+    void notePanes($).catch(() => {})
     refreshEndedAt = Date.now()
     refreshMs = refreshEndedAt - startedAt
   }
@@ -2607,7 +2718,7 @@ export const register: Register = on => {
     await $.command.register({ name: 'tokens', description: '打开 Claude 用量面板；/tokens card 放用量卡，/tokens quota|today|week|calls|clients 文字查询（不占额度），/tokens report|csv 导出，/tokens help 全部用法' })
     await $.command.register({ name: 'tokens-card', description: '在对话中放一张实时用量卡（额度、今日、热力图、趋势）' })
     const prefs = await loadSettings($)
-    if (prefs.openOnStart) void $.ui.open({ id: PANE, title: TITLE })
+    void restorePanes($, prefs.openOnStart).catch(() => {})
     void refresh($).catch(() => {})
     $.clock.every(30_000, () => void tick($).catch(() => {}))
     return result
@@ -2619,8 +2730,7 @@ export const register: Register = on => {
     if (/^\s*(card|卡|here|对话)\s*$/i.test(e.args ?? '')) return { text: await placeCard($) }
     const answer = await tokensQuery($, e.args ?? '', (e as any).surface)
     if (answer !== null) return { text: answer, isTextDisplayOnly: true as const }
-    await $.ui.open({ id: PANE, title: TITLE })
-    void refresh($).catch(() => {})
+    await openPane($, PANE)
     return { text: '已打开 Claude 用量面板。' }
   })
 
@@ -2630,7 +2740,21 @@ export const register: Register = on => {
     return result
   })
 
+  on('ui.close', async ($, e, next) => {
+    const result = await next(e)
+    if (e.origin?.kind !== 'unload') void notePanes($).catch(() => {})
+    return result
+  })
+
+  // Someone looks at it again: the figures should not be minutes old.
+  on('session.attach', async ($, e, next) => {
+    activeAt = Date.now()
+    void refresh($).catch(() => {})
+    return next(e)
+  })
+
   on('turn.start', async ($, e, next) => {
+    activeAt = Date.now()
     if (e.agentId === undefined) turnStartedAt = Date.now()
     return next(e)
   })
@@ -2667,6 +2791,7 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
+    activeAt = Date.now()
     if (e.agentId === undefined) {
       turns += 1
       const ms = e.durationMs || (turnStartedAt ? Date.now() - turnStartedAt : 0)
@@ -2747,7 +2872,7 @@ export const register: Register = on => {
         </Box>
         <Box flexDirection="row" gap={1} flexShrink={0}>
           <Button key="toggle" label={isCollapsed ? '展开 ⌃' : '收起 ⌄'} onPress={() => update($, collapsed, v => !v)} />
-          <Button key="open" label="详情" onPress={() => $.ui.open({ id: PANE, title: TITLE })} />
+          <Button key="open" label="详情" onPress={() => openPane($, PANE)} />
         </Box>
       </Box>
     )
@@ -2856,7 +2981,7 @@ export const register: Register = on => {
       <Box flexDirection="column">
         <Button key="m-card" onPress={() => void placeCard($).catch(() => {})}>放一张用量卡{line ? <Text dimColor>{line}</Text> : null}</Button>
         <Button key="m-report" onPress={() => void copyReport($, e.surface).then(t => $.ui.toast(t)).catch(() => {})}>复制用量报告（Markdown）</Button>
-        <Button key="m-open" onPress={() => void $.ui.open({ id: PANE, title: TITLE })}>打开 Claude 用量面板</Button>
+        <Button key="m-open" onPress={() => void openPane($, PANE)}>打开 Claude 用量面板</Button>
       </Box>
     )
   })
@@ -3169,7 +3294,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
           </Text>
         )}
         {s && <Text size="caption" dimColor tabular>本会话 ≈ {fmtUsd(s.sessionCost)} · {s.sessionCalls} 次调用</Text>}
-        <Button key="w-open" label="打开详情" onPress={() => $.ui.open({ id: PANE, title: TITLE })} />
+        <Button key="w-open" label="打开详情" onPress={() => openPane($, PANE)} />
       </Box>
     )
   }
@@ -3714,7 +3839,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       {isRow ? (
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
         <Text weight="bold" color={T_FG}>Claude 用量 <Text size="caption" dimColor>{s ? `· ${fmtClock(s.updatedAt)} 更新，实时` : '· 统计中…'}</Text></Text>
-        <Button key="r-open" label="详情" onPress={() => $.ui.open({ id: PANE, title: TITLE })} />
+        <Button key="r-open" label="详情" onPress={() => openPane($, PANE)} />
       </Box>
       ) : (
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
@@ -3722,11 +3847,11 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
         <Box flexDirection="row" gap={1} flexWrap="wrap">
           <Button key="h-card" label="放进对话" onPress={() => void placeCard($).catch(() => {})} />
           {isFull ? (
-            <Button key="h-unfull" label="退出全屏" onPress={() => $.ui.close({ id: PANE_FULL })} />
+            <Button key="h-unfull" label="退出全屏" onPress={() => void $.ui.close({ id: PANE_FULL }).then(() => notePanes($)).catch(() => {})} />
           ) : (
-            <Button key="h-full" label="全屏" onPress={() => $.ui.open({ id: PANE_FULL, title: TITLE, placement: 'full', closeOnEscape: true })} />
+            <Button key="h-full" label="全屏" onPress={() => openPane($, PANE_FULL)} />
           )}
-          <Button key="h-mini" label="小窗" onPress={() => $.ui.open({ id: PANE_MINI, title: 'Claude 用量 · 小窗', placement: 'widget' })} />
+          <Button key="h-mini" label="小窗" onPress={() => openPane($, PANE_MINI)} />
           <Button key="h-refresh" label="刷新" onPress={() => void refresh($, true).catch(() => {})} />
         </Box>
       </Box>
