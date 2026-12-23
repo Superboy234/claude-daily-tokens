@@ -40,12 +40,23 @@ const LAYOUTS: [string, string, string[]][] = [
   ['cost', '费用优先', ['value', 'estimate', 'today', 'week', 'trend', 'rank', 'limits']],
   ['speed', '性能优先', ['calls', 'context', 'limits', 'today', 'heat']],
 ]
+// The pane's pages: each shows some of the sections, so a page is short enough
+// to need little scrolling and a redraw makes few charts. `all` has every one.
+const PAGES: [Settings['page'], string, string[]][] = [
+  ['overview', '概览', ['limits', 'context', 'today']],
+  ['detail', '明细', ['calls', 'week']],
+  ['cost', '费用', ['estimate', 'value', 'trend', 'rank']],
+  ['history', '历史', ['life', 'heat']],
+  ['all', '全部', SECTION_KEYS],
+  ['settings', '设置', []],
+]
+const SETTINGS_TABS: [Settings['settingsTab'], string][] = [['general', '通用'], ['card', '卡片与状态条'], ['pane', '面板']]
 // How the pane draws a limit window, and how tall the card above the prompt is.
 const LIMIT_STYLES: [Settings['limitStyle'], string][] = [['ring', '圆环'], ['cells', '分段格'], ['line', '单行']]
 const CARD_STYLES: [Settings['cardStyle'], string][] = [['full', '完整'], ['slim', '精简']]
 const DEFAULT_SETTINGS: Settings = {
   openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
-  heatGrain: 'hour', stripItems: STRIP_ITEMS.map(([k]) => k), hidden: [], settingsOpen: true, lifeMode: 'day',
+  heatGrain: 'hour', stripItems: STRIP_ITEMS.map(([k]) => k), hidden: [], page: 'overview', settingsTab: 'general', lifeMode: 'day',
   alerts: [80, 95], notify: false, extras: ['statusline', 'beside', 'menu'], callFilter: 'all',
   order: SECTION_KEYS, orderOpen: false, limitStyle: 'ring', cardStyle: 'full',
 }
@@ -73,7 +84,7 @@ function forPlan(lv: Live | null, plan: number): Live | null {
 }
 const STRIP_PERIODS = [1, 7, 30, 90]
 const STRIP_LABEL: Record<number, string> = { 1: '今日', 7: '近 1 周', 30: '近 1 月', 90: '近 3 月' }
-const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-7' })
+const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-8' })
 const SETTINGS_KEY = 'settings-1' // in $.store, shared by every session
 const RANGES = [7, 30, 90]
 
@@ -901,7 +912,8 @@ function cleanSettings(v: any): Settings {
     heatGrain: o.heatGrain === 'day' ? 'day' : 'hour',
     stripItems: Array.isArray(o.stripItems) ? STRIP_ITEMS.map(([k]) => k).filter(k => o.stripItems.includes(k)) : DEFAULT_SETTINGS.stripItems,
     hidden: Array.isArray(o.hidden) ? SECTIONS.map(([k]) => k).filter(k => o.hidden.includes(k)) : [],
-    settingsOpen: typeof o.settingsOpen === 'boolean' ? o.settingsOpen : DEFAULT_SETTINGS.settingsOpen,
+    page: PAGES.some(([v]) => v === o.page) ? o.page : DEFAULT_SETTINGS.page,
+    settingsTab: SETTINGS_TABS.some(([v]) => v === o.settingsTab) ? o.settingsTab : DEFAULT_SETTINGS.settingsTab,
     lifeMode: o.lifeMode === 'week' || o.lifeMode === 'total' ? o.lifeMode : 'day',
     alerts: Array.isArray(o.alerts) ? ALERT_STEPS.filter(n => o.alerts.includes(n)) : DEFAULT_SETTINGS.alerts,
     notify: typeof o.notify === 'boolean' ? o.notify : DEFAULT_SETTINGS.notify,
@@ -946,6 +958,8 @@ function moveKey(order: string[], key: string, by: -1 | 1): string[] {
 async function loadSettings($: EngineInterface): Promise<Settings> {
   let v: Settings = DEFAULT_SETTINGS
   try { v = cleanSettings(await $.store.get(SETTINGS_KEY)) } catch {}
+  // A new session starts on the usage, not on the settings left open.
+  if (v.page === 'settings') v = { ...v, page: DEFAULT_SETTINGS.page }
   await update($, settings, () => v)
   return v
 }
@@ -3532,7 +3546,10 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       {choices('range', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v }))}
     </Box>
   )
-  const visible = prefs.order.filter(shows)
+  // A card in the conversation has no page buttons, so it draws every section.
+  const page = isRow ? 'all' : prefs.page
+  const pageKeys = PAGES.find(([k]) => k === page)?.[2] ?? SECTION_KEYS
+  const visible = prefs.order.filter(k => shows(k) && pageKeys.includes(k))
   const firstRanged = visible.find(k => k === 'trend' || k === 'rank')
   const body = visible.map(k => {
     if (s === null && k !== 'limits' && k !== 'context') return null
@@ -3570,46 +3587,63 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
         </Box>
       </Box>
       )}
-      {!isRow && <Box flexDirection="row" justifyContent="space-between" alignItems="center" marginTop={1}>
-        <Text weight="bold" color={T_FG}>设置</Text>
-        <Button key="s-fold" label={prefs.settingsOpen ? '收起 ⌃' : '展开 ⌄'} onPress={() => void changeSettings($, { settingsOpen: !prefs.settingsOpen })} />
-      </Box>}
-      {!isRow && prefs.settingsOpen && (
+      {!isRow && (
+        <Box flexDirection="row" gap={1} flexWrap="wrap">
+          {choices('page', PAGES.map(([k, name]) => [k, name] as [Settings['page'], string]), prefs.page, v => void changeSettings($, { page: v }))}
+        </Box>
+      )}
+      {page === 'settings' && (
       <Box flexDirection="column" gap={1} paddingX={isRich ? 2 : 1} paddingY={isRich ? 1 : 0} borderStyle="round" borderColor={UI.border}>
-        {setRow('s-open', '启动时打开详情', '新会话开始时自动打开这个面板', choices('open', [[false, '关'], [true, '开']] as [boolean, string][], prefs.openOnStart, v => void changeSettings($, { openOnStart: v })))}
-        {setRow('s-band', '输入框上方卡片', '关闭后不显示卡片和状态条，可用 /tokens 打开面板', choices('band', [[true, '显示'], [false, '隐藏']] as [boolean, string][], prefs.showBand, v => void changeSettings($, { showBand: v })))}
-        {setRow('s-range', '默认范围', '趋势与排行显示的时间范围', choices('range2', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v })))}
-        {setRow('s-heat', '热力图颜色', '颜色深浅代表 tokens 还是费用', choices('heat', [['tokens', 'Tokens'], ['cost', '费用']] as ['tokens' | 'cost', string][], prefs.heatMetric, v => void changeSettings($, { heatMetric: v })))}
-        {setRow('s-strip', '状态条费用', '输入框上方状态条里显示哪段时间的费用', choices('strip', STRIP_PERIODS.map(n => [n, STRIP_LABEL[n]!] as [number, string]), prefs.stripPeriod, v => void changeSettings($, { stripPeriod: v })))}
-        {setRow('s-items', '状态条项目', '收起时状态条显示哪些指标（窗口太窄时仍会自动省略）', toggles('items', STRIP_ITEMS, k => prefs.stripItems.includes(k), k => void changeSettings($, { stripItems: toggleIn(prefs.stripItems, k) })))}
-        {setRow('s-grain', '热力图格子', '一格一小时（近 7 天），或一格一天（近 3 月）', choices('grain', [['hour', '一小时'], ['day', '一天']] as ['hour' | 'day', string][], prefs.heatGrain, v => void changeSettings($, { heatGrain: v })))}
-        {setRow('s-alerts', '额度提醒', '5 小时 / 每周额度用到这些百分比时提醒一次（每个窗口每条线只提醒一次）', toggles('alerts', ALERT_STEPS.map(n => [String(n), `${n}%`] as [string, string]), k => prefs.alerts.includes(Number(k)), k => void changeSettings($, { alerts: prefs.alerts.includes(Number(k)) ? prefs.alerts.filter(n => n !== Number(k)) : [...prefs.alerts, Number(k)] })))}
-        {setRow('s-notify', '系统通知', '提醒除了弹出提示，也发一条系统通知（按你的通知设置）', choices('notify', [[false, '关'], [true, '开']] as [boolean, string][], prefs.notify, v => void changeSettings($, { notify: v })))}
-        {setRow('s-extras', '其他显示位置', EXTRAS.map(([, name, hint]) => `${name}：${hint}`).join('；'), toggles('extras', EXTRAS.map(([k, name]) => [k, name] as [string, string]), k => prefs.extras.includes(k), k => void changeSettings($, { extras: toggleIn(prefs.extras, k) }).then(() => pinStatus($, s, lv))))}
-        {setRow('s-card', '卡片样式', '输入框上方卡片：完整，或只有一行指标的精简版', choices('cardst', CARD_STYLES, prefs.cardStyle, v => void changeSettings($, { cardStyle: v })))}
-        {setRow('s-limit', '额度样式', '详情面板里额度的画法', choices('limitst', LIMIT_STYLES, prefs.limitStyle, v => void changeSettings($, { limitStyle: v })))}
-        {setRow('s-layout', '面板布局', '一键套用区块组合与顺序，之后仍可逐个调整', choices('layout', LAYOUTS.map(([k, name]) => [k, name] as [string, string]), layoutOf(prefs), v => void changeSettings($, layoutPatch(v))))}
-        {setRow('s-order', '区块与顺序', '显示哪些区块，以及它们的上下顺序', <Button key="order-fold" label={prefs.orderOpen ? '收起 ⌃' : '调整 ⌄'} onPress={() => void changeSettings($, { orderOpen: !prefs.orderOpen })} />)}
-        {prefs.orderOpen && (
-          <Box flexDirection="column">
-            {prefs.order.map((k, i) => {
-              const name = SECTIONS.find(([key]) => key === k)?.[1] ?? k
-              return (
-                <Box key={`ord-${k}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-                  <Button key={`sections-${k}`} label={shows(k) ? `● ${name}` : `○ ${name}`} onPress={() => void changeSettings($, { hidden: toggleIn(prefs.hidden, k) })} />
-                  <Box flexDirection="row" gap={1}>
-                    {i > 0 && <Button key={`up-${k}`} label="↑" onPress={() => void changeSettings($, { order: moveKey(prefs.order, k, -1) })} />}
-                    {i < prefs.order.length - 1 && <Button key={`down-${k}`} label="↓" onPress={() => void changeSettings($, { order: moveKey(prefs.order, k, 1) })} />}
-                  </Box>
-                </Box>
-              )
-            })}
+        <Box flexDirection="row" gap={1} flexWrap="wrap">
+          {choices('stab', SETTINGS_TABS, prefs.settingsTab, v => void changeSettings($, { settingsTab: v }))}
+        </Box>
+        {prefs.settingsTab === 'general' && (
+          <Box flexDirection="column" gap={1}>
+            {setRow('s-open', '启动时打开详情', '新会话开始时自动打开这个面板', choices('open', [[false, '关'], [true, '开']] as [boolean, string][], prefs.openOnStart, v => void changeSettings($, { openOnStart: v })))}
+            {setRow('s-alerts', '额度提醒', '5 小时 / 每周额度用到这些百分比时提醒一次（每个窗口每条线只提醒一次）', toggles('alerts', ALERT_STEPS.map(n => [String(n), `${n}%`] as [string, string]), k => prefs.alerts.includes(Number(k)), k => void changeSettings($, { alerts: prefs.alerts.includes(Number(k)) ? prefs.alerts.filter(n => n !== Number(k)) : [...prefs.alerts, Number(k)] })))}
+            {setRow('s-notify', '系统通知', '提醒除了弹出提示，也发一条系统通知（按你的通知设置）', choices('notify', [[false, '关'], [true, '开']] as [boolean, string][], prefs.notify, v => void changeSettings($, { notify: v })))}
+            {setRow('s-extras', '其他显示位置', EXTRAS.map(([, name, hint]) => `${name}：${hint}`).join('；'), toggles('extras', EXTRAS.map(([k, name]) => [k, name] as [string, string]), k => prefs.extras.includes(k), k => void changeSettings($, { extras: toggleIn(prefs.extras, k) }).then(() => pinStatus($, s, lv))))}
+          </Box>
+        )}
+        {prefs.settingsTab === 'card' && (
+          <Box flexDirection="column" gap={1}>
+            {setRow('s-band', '输入框上方卡片', '关闭后不显示卡片和状态条，可用 /tokens 打开面板', choices('band', [[true, '显示'], [false, '隐藏']] as [boolean, string][], prefs.showBand, v => void changeSettings($, { showBand: v })))}
+            {setRow('s-card', '卡片样式', '输入框上方卡片：完整，或只有一行指标的精简版', choices('cardst', CARD_STYLES, prefs.cardStyle, v => void changeSettings($, { cardStyle: v })))}
+            {setRow('s-strip', '状态条费用', '输入框上方状态条里显示哪段时间的费用', choices('strip', STRIP_PERIODS.map(n => [n, STRIP_LABEL[n]!] as [number, string]), prefs.stripPeriod, v => void changeSettings($, { stripPeriod: v })))}
+            {setRow('s-items', '状态条项目', '收起时状态条显示哪些指标（窗口太窄时仍会自动省略）', toggles('items', STRIP_ITEMS, k => prefs.stripItems.includes(k), k => void changeSettings($, { stripItems: toggleIn(prefs.stripItems, k) })))}
+          </Box>
+        )}
+        {prefs.settingsTab === 'pane' && (
+          <Box flexDirection="column" gap={1}>
+            {setRow('s-layout', '面板布局', '一键套用区块组合与顺序，之后仍可逐个调整', choices('layout', LAYOUTS.map(([k, name]) => [k, name] as [string, string]), layoutOf(prefs), v => void changeSettings($, layoutPatch(v))))}
+            {setRow('s-limit', '额度样式', '详情面板里额度的画法', choices('limitst', LIMIT_STYLES, prefs.limitStyle, v => void changeSettings($, { limitStyle: v })))}
+            {setRow('s-range', '默认范围', '趋势与排行显示的时间范围', choices('range2', RANGES.map(n => [n, rangeName(n)] as [number, string]), rangeDays, v => void changeSettings($, { range: v })))}
+            {setRow('s-heat', '热力图颜色', '颜色深浅代表 tokens 还是费用', choices('heat', [['tokens', 'Tokens'], ['cost', '费用']] as ['tokens' | 'cost', string][], prefs.heatMetric, v => void changeSettings($, { heatMetric: v })))}
+            {setRow('s-grain', '热力图格子', '一格一小时（近 7 天），或一格一天（近 3 月）', choices('grain', [['hour', '一小时'], ['day', '一天']] as ['hour' | 'day', string][], prefs.heatGrain, v => void changeSettings($, { heatGrain: v })))}
+            {setRow('s-order', '区块与顺序', '显示哪些区块，以及它们的上下顺序', <Button key="order-fold" label={prefs.orderOpen ? '收起 ⌃' : '调整 ⌄'} onPress={() => void changeSettings($, { orderOpen: !prefs.orderOpen })} />)}
+            {prefs.orderOpen && (
+              <Box flexDirection="column">
+                {prefs.order.map((k, i) => {
+                  const name = SECTIONS.find(([key]) => key === k)?.[1] ?? k
+                  return (
+                    <Box key={`ord-${k}`} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+                      <Button key={`sections-${k}`} label={shows(k) ? `● ${name}` : `○ ${name}`} onPress={() => void changeSettings($, { hidden: toggleIn(prefs.hidden, k) })} />
+                      <Box flexDirection="row" gap={1}>
+                        {i > 0 && <Button key={`up-${k}`} label="↑" onPress={() => void changeSettings($, { order: moveKey(prefs.order, k, -1) })} />}
+                        {i < prefs.order.length - 1 && <Button key={`down-${k}`} label="↓" onPress={() => void changeSettings($, { order: moveKey(prefs.order, k, 1) })} />}
+                      </Box>
+                    </Box>
+                  )
+                })}
+              </Box>
+            )}
           </Box>
         )}
       </Box>
       )}
 
       {body}
+      {page !== 'settings' && visible.length === 0 && <Text dimColor>这一页的区块都隐藏了，可在「设置 → 面板」里打开。</Text>}
       {s === null ? (
         <Text dimColor>正在统计近 3 个月用量…（首次需要读取全部会话记录）</Text>
       ) : (

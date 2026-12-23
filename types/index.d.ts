@@ -138,8 +138,10 @@ export type Settings = {
   stripItems: string[]
   /** Pane sections hidden by the person (keys of SECTIONS). */
   hidden: string[]
-  /** Whether the pane's settings section is unfolded. */
-  settingsOpen: boolean
+  /** The pane's page: which sections it shows, or the settings. */
+  page: 'overview' | 'detail' | 'cost' | 'history' | 'all' | 'settings'
+  /** The settings page's own tab. */
+  settingsTab: 'general' | 'card' | 'pane'
   /** What the lifetime grid colours: each day, each week's total, or the running total. */
   lifeMode: 'day' | 'week' | 'total'
   /** Percent-used thresholds of a limit window that raise a reminder (from ALERT_STEPS); empty for none. */

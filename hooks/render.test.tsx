@@ -88,10 +88,10 @@ const CALLS = [
 ]
 const ORDER = ['limits', 'context', 'today', 'calls', 'week', 'estimate', 'value', 'life', 'heat', 'trend', 'rank']
 const SET = (o: Record<string, unknown> = {}) => ({
-  shape: 'settings-7',
+  shape: 'settings-8',
   value: {
     openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
-    heatGrain: 'hour', stripItems: ['tps', 'ttft', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], settingsOpen: true, lifeMode: 'day',
+    heatGrain: 'hour', stripItems: ['tps', 'ttft', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], page: 'all', settingsTab: 'general', lifeMode: 'day',
     alerts: [80, 95], notify: false, extras: ['statusline', 'beside', 'menu'], callFilter: 'all',
     order: ORDER, orderOpen: false, limitStyle: 'ring', cardStyle: 'full', ...o,
   },
@@ -127,7 +127,8 @@ test('the pane draws the details on every surface', async ($, on) => {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /订阅额度/ }))?.text).toBe('订阅额度')
     expect((await ui.find({ type: 'Text', text: /42 次请求/ }))?.text).toContain('42 次请求')
-    for (const title of ['费用估算', '用量热力图 · 近 7 天', '每日趋势 · 近 1 月', '项目排行 · 近 1 月', '模型 · 近 1 月', '设置']) {
+    expect(await ui.find({ type: 'Button', key: 'page-settings' })).toBeTruthy()
+    for (const title of ['费用估算', '用量热力图 · 近 7 天', '每日趋势 · 近 1 月', '项目排行 · 近 1 月', '模型 · 近 1 月']) {
       expect((await ui.find({ type: 'Text', text: title }))?.text).toBe(title)
     }
     if (surface === 'terminal') expect((await ui.find({ type: 'Text', text: /claude-daily-tokens/ }))?.text).toBe('claude-daily-tokens')
@@ -264,27 +265,29 @@ const pressed = async ($: any, on: any, key: string, o: Record<string, unknown>)
 }
 
 test('a section moves up in the order, and only by one', async ($, on) => {
-  const saved = await pressed($, on, 'up-today', { orderOpen: true })
+  const saved = await pressed($, on, 'up-today', { page: 'settings', settingsTab: 'pane', orderOpen: true })
   expect(saved.order.slice(0, 4)).toEqual(['limits', 'today', 'context', 'calls'])
   expect(saved.order.length).toBe(ORDER.length)
 })
 
 test('a ready-made layout sets the order and hides the rest', async ($, on) => {
-  const saved = await pressed($, on, 'layout-speed', {})
+  const saved = await pressed($, on, 'layout-speed', { page: 'settings', settingsTab: 'pane' })
   expect(saved.order.slice(0, 5)).toEqual(['calls', 'context', 'limits', 'today', 'heat'])
   expect(saved.hidden).toEqual(['week', 'estimate', 'value', 'life', 'trend', 'rank'])
 })
 
 test('settings saved by an older version get the default layout', async ($, on) => {
-  const saved = await pressed($, on, 's-fold', { order: undefined, limitStyle: 'nope', cardStyle: undefined })
+  const saved = await pressed($, on, 'page-detail', { page: 'nope', settingsTab: undefined, order: undefined, limitStyle: 'nope', cardStyle: undefined })
   expect(saved.order).toEqual(ORDER)
+  expect(saved.page).toBe('detail')
+  expect(saved.settingsTab).toBe('general')
   expect(saved.limitStyle).toBe('ring')
   expect(saved.cardStyle).toBe('full')
 })
 
 test('the pane draws its sections in the chosen order', async ($, on) => {
   const prev = VALUES.settings
-  VALUES.settings = SET({ settingsOpen: false, order: ['rank', 'today', ...ORDER.filter(k => k !== 'rank' && k !== 'today')] })
+  VALUES.settings = SET({ order: ['rank', 'today', ...ORDER.filter(k => k !== 'rank' && k !== 'today')] })
   seed(on)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
@@ -297,6 +300,27 @@ test('the pane draws its sections in the chosen order', async ($, on) => {
     expect(at('今日')).toBeLessThan(at('订阅额度'))
     expect(all.filter((x: string) => x === '范围').length).toBe(1)
     await ui.unmount()
+  }
+  VALUES.settings = prev
+})
+
+test('each page draws only its own sections, and every section has a page', async ($, on) => {
+  const prev = VALUES.settings
+  seed(on)
+  const titles: Record<string, RegExp> = { 订阅额度: /^订阅额度$/, 上下文组成: /^上下文组成/, 调用明细: /^调用明细/, 订阅价值: /^订阅价值/, 生涯用量: /^生涯用量/ }
+  const want: Record<string, string[]> = {
+    overview: ['订阅额度', '上下文组成'], detail: ['调用明细'], cost: ['订阅价值'], history: ['生涯用量'], all: Object.keys(titles), settings: [],
+  }
+  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
+    for (const [page, shown] of Object.entries(want)) {
+      VALUES.settings = SET({ page })
+      const ui = await $.ui.mount({ ...PANE, surface })
+      const drawn = []
+      for (const [name, text] of Object.entries(titles)) if (await ui.find({ type: 'Text', text })) drawn.push(name)
+      expect(drawn).toEqual(shown)
+      expect(!!(await ui.find({ type: 'Text', text: '启动时打开详情' }))).toBe(page === 'settings')
+      await ui.unmount()
+    }
   }
   VALUES.settings = prev
 })
@@ -323,7 +347,7 @@ test('the widget seat draws a glance', async ($, on) => {
   seed(on)
   const ui = await $.ui.mount({ ...PANE, requestId: 'daily-tokens-mini', props: { ...PANE.props, placement: 'widget' }, surface: 'desktop' } as any)
   expect((await ui.find({ type: 'Text', text: /^今日 $/ }))?.text).toBe('今日 ')
-  expect(await ui.find({ type: 'Text', text: '设置' })).toBeFalsy()
+  expect(await ui.find({ type: 'Button', key: 'page-settings' })).toBeFalsy()
   await ui.unmount()
 })
 
@@ -346,7 +370,7 @@ test('a card placed in the conversation draws the dashboard without settings', a
     const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'Placed', requestId: 'row-1', props: { id: 'card-x', plugin: 'daily-tokens' }, surface } as any)
     expect((await ui.find({ type: 'Text', text: /^Claude 用量/ }))?.text).toContain('Claude 用量')
     expect((await ui.find({ type: 'Text', text: '今日模型 · 2 个' }))?.text).toBe('今日模型 · 2 个')
-    expect(await ui.find({ type: 'Text', text: '设置' })).toBeFalsy()
+    expect(await ui.find({ type: 'Button', key: 'page-settings' })).toBeFalsy()
     await ui.unmount()
   }
 })
