@@ -163,7 +163,8 @@ type Bucket = {
 const HORIZON_DAYS = 90 // the longest range; the heat map uses the last 7
 const LIFE_WEEKS = 53 // the lifetime activity grid: this week and the 52 before it
 const TASK_GAP = 30 * 60 * 1000 // a quiet spell this long ends a task
-const SCAN_PARALLEL = 6 // files read at once
+const SCAN_PARALLEL = 6 // files read, or folders listed, at once
+const RELIST_EVERY = 10 * 60 * 1000 // an idle project's folder
 
 const zeroT = (): TokenCounts => ({ input: 0, cacheWrite: 0, cacheRead: 0, output: 0 })
 
@@ -1038,10 +1039,34 @@ async function publish($: EngineInterface, snap: Stats, force = false): Promise<
   await update($, stats, () => snap)
 }
 
+// Runs `fn` over the items, `n` at a time: each is mostly a wait for the host.
+async function inParallel<T>(items: T[], n: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0
+  const worker = async () => { while (next < items.length) await fn(items[next++]!) }
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker))
+}
+
+// Project folders as last listed: `mtimeMs` is the folder's own (it changes
+// when a file is added), `newest` its latest transcript's.
+const listedDirs = new Map<string, { at: number; mtimeMs: number; newest: number }>()
+let refreshEndedAt = 0
+let refreshMs = 0
+
+// The timer's refresh: on a busy machine a scan takes long, and every open
+// session runs one, so it rests five times as long as the last one took.
+async function tick($: EngineInterface): Promise<void> {
+  if (Date.now() - refreshEndedAt < refreshMs * 5) return
+  await refresh($)
+}
+
 async function refresh($: EngineInterface, force = false): Promise<void> {
   if (busy) return
   busy = true
-  const lv = await refreshLive($, true, force)
+  const startedAt = Date.now()
+  // Read alongside: right after a start it can take seconds, and the cached
+  // figures should not wait for it.
+  const reading = refreshLive($, true, force).catch(() => null)
+  let lv: Live | null = null
   try {
     const now = Date.now()
     const horizon = midnight(now - (HORIZON_DAYS - 1) * DAY)
@@ -1050,6 +1075,7 @@ async function refresh($: EngineInterface, force = false): Promise<void> {
     const { transcriptPath } = await $.session.info()
     const root = transcriptPath ? claudeDir(transcriptPath) : null
     if (!root) {
+      lv = await reading
       await publish($, snapshot(lv, '找不到本地会话记录目录'), force)
       return
     }
@@ -1059,22 +1085,44 @@ async function refresh($: EngineInterface, force = false): Promise<void> {
     // already seen, so nothing counts twice).
     if (state.offsets.size === 0 && await loadCache($, root, horizon)) {
       for (const f of [...state.offsets.keys()]) if (f === `${mine}.jsonl` || f.startsWith(`${mine}/`)) state.offsets.delete(f)
-      await update($, stats, () => snapshot(lv, null))
+      state.subListed.delete(mine)
+      const seen = await read($, live)
+      await update($, stats, () => snapshot(seen, null))
+    }
+    const isFirst = state.offsets.size === 0
+
+    // This session's own files come first: its figures should not wait for
+    // every project to be listed.
+    if (!state.offsets.has(`${mine}.jsonl`)) {
+      try {
+        const own = [{ path: `${mine}.jsonl`, size: (await $.fs.stat(`${mine}.jsonl`)).size }, ...await listJsonl($, `${mine}/subagents`, 0)]
+        await inParallel(own, SCAN_PARALLEL, f => scanFile($, f.path, f.size, true, horizon))
+        const seen = await read($, live)
+        await update($, stats, () => snapshot(seen, null))
+      } catch {} // the listing below tries again
     }
 
+    lv = await reading
     // Only files that grew since the last scan, newest first, so today's
     // figures arrive before the lifetime totals finish on a first scan.
     type Job = { path: string; size: number; mtimeMs: number; isMine: boolean }
     const jobs: Job[] = []
-    const projects = await $.fs.list(`${root}/projects`)
-    for (const project of projects) {
-      if (project.kind !== 'dir') continue
+    const projects = (await $.fs.list(`${root}/projects`)).filter(p => {
+      if (p.kind !== 'dir') return false
+      // A folder nobody works in is listed only now and then: a new transcript
+      // changes the folder's time, only one resumed after hours does not.
+      const was = listedDirs.get(p.name)
+      return force || !was || was.mtimeMs !== p.mtimeMs || now - was.newest < 2 * HOUR || now - was.at > RELIST_EVERY
+    })
+    await inParallel(projects, SCAN_PARALLEL, async project => {
       const dir = `${root}/projects/${project.name}`
       let entries: { name: string; kind: string; size: number; mtimeMs: number }[]
-      try { entries = await $.fs.list(dir) } catch { continue }
+      try { entries = await $.fs.list(dir) } catch { return }
       const dirs = new Set(entries.filter(f => f.kind === 'dir').map(f => f.name))
+      let newest = 0
       for (const f of entries) {
         if (f.kind !== 'file' || !f.name.endsWith('.jsonl')) continue
+        newest = Math.max(newest, f.mtimeMs)
         const path = `${dir}/${f.name}`
         const id = f.name.slice(0, -'.jsonl'.length)
         const base = `${dir}/${id}`
@@ -1090,33 +1138,29 @@ async function refresh($: EngineInterface, force = false): Promise<void> {
           if (sub.size !== state.offsets.get(sub.path)) jobs.push({ path: sub.path, size: sub.size, mtimeMs: f.mtimeMs, isMine })
         }
       }
-    }
+      listedDirs.set(project.name, { at: now, mtimeMs: project.mtimeMs, newest })
+    })
     jobs.sort((x, y) => y.mtimeMs - x.mtimeMs)
-    const isFirst = state.offsets.size === 0
     let shownAt = Date.now()
-    let next = 0
     // A few reads at once: each is a round trip to the host.
     // One that cannot be read now (deleted since the listing, held by another
     // program) is left for the next refresh; the rest still count.
     const failed: string[] = []
-    const worker = async () => {
-      while (next < jobs.length) {
-        const j = jobs[next++]!
-        try {
-          await scanFile($, j.path, j.size, j.isMine, horizon)
-        } catch (err) {
-          const why = whyFailed(err)
-          // List this session's subagents again next time, idle or not.
-          state.subListed.delete(j.path.replace(/\/subagents\/[^/]+$/, ''))
-          if (why !== 'ENOENT') failed.push(why)
-        }
-        if (isFirst && Date.now() - shownAt > 2000) {
-          shownAt = Date.now()
-          await update($, stats, () => snapshot(lv, null))
-        }
+    await inParallel(jobs, SCAN_PARALLEL, async j => {
+      try {
+        await scanFile($, j.path, j.size, j.isMine, horizon)
+      } catch (err) {
+        const why = whyFailed(err)
+        // List this session's subagents again next time, idle or not.
+        state.subListed.delete(j.path.replace(/\/subagents\/[^/]+$/, ''))
+        listedDirs.delete(j.path.slice(`${root}/projects/`.length).split('/')[0]!)
+        if (why !== 'ENOENT') failed.push(why)
       }
-    }
-    await Promise.all(Array.from({ length: Math.min(SCAN_PARALLEL, jobs.length) }, worker))
+      if (isFirst && Date.now() - shownAt > 2000) {
+        shownAt = Date.now()
+        await update($, stats, () => snapshot(lv, null))
+      }
+    })
     const skipped = failed.length > 0 ? `${failed.length} 个会话文件这次没读到（${[...new Set(failed)].slice(0, 2).join('、')}），下次刷新会重试` : null
     const snap: Stats = { ...snapshot(lv, null), skipped }
     await publish($, snap, force)
@@ -1129,6 +1173,8 @@ async function refresh($: EngineInterface, force = false): Promise<void> {
     await publish($, snapshot(lv, `统计失败：${whyFailed(err)}`), force)
   } finally {
     busy = false
+    refreshEndedAt = Date.now()
+    refreshMs = refreshEndedAt - startedAt
   }
 }
 
@@ -2563,7 +2609,7 @@ export const register: Register = on => {
     const prefs = await loadSettings($)
     if (prefs.openOnStart) void $.ui.open({ id: PANE, title: TITLE })
     void refresh($).catch(() => {})
-    $.clock.every(30_000, () => void refresh($).catch(() => {}))
+    $.clock.every(30_000, () => void tick($).catch(() => {}))
     return result
   })
 

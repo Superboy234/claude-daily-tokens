@@ -595,6 +595,7 @@ test('a file that cannot be read is skipped, and the others still count', async 
   const root = 'C:/u/.claude'
   const mine = `${root}/projects/p/s1.jsonl`
   let isBusy = true
+  const listed: Record<string, number> = {}
   const line = (id: string) => JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), requestId: id, cwd: 'C:/w/p', entrypoint: 'cli',
     message: { id: `msg_${id}`, model: 'claude-opus-5-5', usage: { input_tokens: 1000, output_tokens: 0 } } }) + '\n'
   const norm = (p: string) => String(p).replace(/\\/g, '/')
@@ -612,7 +613,9 @@ test('a file that cannot be read is skipped, and the others still count', async 
   })
   on('fs.list', ((_: unknown, e: any) => {
     const path = norm(e.path)
-    if (path === `${root}/projects`) return { value: [{ name: 'p', kind: 'dir', size: 0, mtimeMs: 0 }] }
+    listed[path] = (listed[path] ?? 0) + 1
+    if (path === `${root}/projects`) return { value: ['p', 'quiet'].map(name => ({ name, kind: 'dir', size: 0, mtimeMs: 0 })) }
+    if (path === `${root}/projects/quiet`) return { value: [{ name: 'q.jsonl', kind: 'file', size: 0, mtimeMs: 0 }] }
     // An idle session's subagent: its folder is listed once, unless a read of it failed.
     if (path === `${root}/projects/p/idle/subagents`) return { value: [{ name: 'busy.jsonl', kind: 'file', size: line(`${path}/busy.jsonl`).length, mtimeMs: 0 }] }
     if (path !== `${root}/projects/p`) return { value: [] }
@@ -635,6 +638,9 @@ test('a file that cannot be read is skipped, and the others still count', async 
   for (let i = 0; i < 40 && last.requests < 3; i++) await new Promise(res => (globalThis as any).setTimeout(res, 50))
   expect(last.requests).toBe(3)
   expect(last.skipped).toBe(null)
+  // A folder in use is listed again, one nobody touched is not.
+  expect(listed[`${root}/projects/p`]).toBe(2)
+  expect(listed[`${root}/projects/quiet`]).toBe(1)
 })
 
 test('the report covers this week and what the plan is worth', async ($, on) => {
