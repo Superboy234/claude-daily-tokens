@@ -3821,6 +3821,9 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
   const page = isRow ? 'all' : prefs.page
   const pageKeys = PAGES.find(([k]) => k === page)?.[2] ?? SECTION_KEYS
   const visible = prefs.order.filter(k => shows(k) && pageKeys.includes(k))
+  // What this page would show but for the settings, so a hidden section can be
+  // brought back where it is missed.
+  const away = page === 'settings' || isRow ? [] : prefs.order.filter(k => !shows(k) && pageKeys.includes(k))
   const firstRanged = visible.find(k => k === 'trend' || k === 'rank')
   const body = visible.map(k => {
     if (s === null && k !== 'limits' && k !== 'context') return null
@@ -3905,7 +3908,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
         )}
         {prefs.settingsTab === 'order' && (
           <Box flexDirection="column" gap={1}>
-            {setRow('s-layout', '面板布局', layoutOf(prefs) ? '套用一组区块与顺序，之后仍可逐个调整' : '当前：自定义（点一个可重置）', choices('layout', LAYOUTS.map(([k, name]) => [k, name] as [string, string]), layoutOf(prefs), v => void changeSettings($, layoutPatch(v))))}
+            {setRow('s-layout', '面板布局', layoutOf(prefs) ? '套用一组区块与顺序，其余区块会在各页隐藏；之后仍可逐个调整' : '当前：自定义（点一个可重置）', choices('layout', LAYOUTS.map(([k, name]) => [k, name] as [string, string]), layoutOf(prefs), v => void changeSettings($, layoutPatch(v))))}
             <Text size="caption" dimColor>● 显示 · ○ 隐藏 · ↑↓ 调整顺序</Text>
             <Box flexDirection="column">
               {prefs.order.map(k => (
@@ -3924,7 +3927,14 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       )}
 
       {body}
-      {page !== 'settings' && visible.length === 0 && <Text dimColor>这一页的区块都隐藏了，可在「设置 → 布局」里打开。</Text>}
+      {away.length > 0 && (
+        <Box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
+          <Text size="caption" dimColor>已隐藏，点一下恢复</Text>
+          {away.map(k => (
+            <Button key={`back-${k}`} label={`＋ ${SECTIONS.find(([key]) => key === k)?.[1] ?? k}`} dimColor onPress={() => void changeSettings($, { hidden: prefs.hidden.filter(h => h !== k) })} />
+          ))}
+        </Box>
+      )}
       {s === null ? (
         <Text dimColor>正在统计近 3 个月用量…（首次需要读取全部会话记录）</Text>
       ) : (

@@ -773,3 +773,26 @@ test('a session started again shows the panes it had open', async ($, on) => {
   await settled(undefined)
   expect(store['panes-1'].other.ids).toEqual(['daily-tokens-mini'])
 })
+
+test('a hidden section can be brought back from the page that misses it', async ($, on) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET({ page: 'history', hidden: ['context', 'calls', 'life', 'heat'] })
+  let saved: any = null
+  on('state.set', (_: unknown, e: any) => { if (e.key === 'settings') saved = e.value?.value ?? e.value; return { value: { isSet: true, version: 2 } } })
+  on('store.set', () => ({ value: undefined }))
+  seed(on)
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface } as any)
+    // This page's own, not the other pages'.
+    expect(await ui.find({ key: 'back-heat' })).toBeTruthy()
+    expect(await ui.find({ key: 'back-context' })).toBeFalsy()
+    await ui.press({ key: 'back-life' })
+    expect(saved.hidden).toEqual(['context', 'calls', 'heat'])
+    await ui.unmount()
+  }
+  VALUES.settings = SET({ page: 'history' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' } as any)
+  expect(await ui.find({ key: 'back-life' })).toBeFalsy()
+  await ui.unmount()
+  VALUES.settings = prev
+})
