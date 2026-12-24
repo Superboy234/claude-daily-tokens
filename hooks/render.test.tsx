@@ -796,3 +796,46 @@ test('a hidden section can be brought back from the page that misses it', async 
   await ui.unmount()
   VALUES.settings = prev
 })
+
+test('a scroll is answered with the tree drawn last, and noted', async ($: any, on: any) => {
+  const prev = VALUES.settings
+  VALUES.settings = SET({ page: 'cost' })
+  seed(on)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const before = JSON.stringify(await ui.find({ type: 'Svg' }))
+  for (const offset of [6, 5, 4, 9]) await ui.redraw({ ...PANE.props, scroll: { offset, bodyRows: 40 } })
+  expect(JSON.stringify(await ui.find({ type: 'Svg' }))).toBe(before)
+  // Its buttons still answer, and a change of settings draws anew.
+  expect(await ui.find({ type: 'Button', key: 'page-history' })).toBeTruthy()
+  VALUES.settings = SET({ page: 'history' })
+  await ui.redraw({ ...PANE.props, scroll: { offset: 0, bodyRows: 40 } })
+  expect(await ui.find({ type: 'Text', text: '生涯用量' })).toBeTruthy()
+  const r = await $.command.run({ command: 'tokens', args: 'scroll' })
+  expect(r.text).toContain('6 → 5')
+  expect(r.text).toMatch(/4 → 9.*被拉回/)
+  expect(r.text).not.toMatch(/6 → 5.*重画/)
+  await ui.unmount()
+  VALUES.settings = prev
+})
+
+test('charts are as wide as the pane, and the call chart is about the cache', async ($: any, on: any) => {
+  const prev = VALUES.settings
+  seed(on)
+  for (const cols of [40, 88, 160]) {
+    VALUES.settings = SET({ page: 'all' })
+    const ui = await $.ui.mount({ ...PANE, props: { ...PANE.props, bodyColumns: cols }, surface: 'desktop' })
+    const svgs = (await ui.findAll({ type: 'Svg' })) as any[]
+    const charts = svgs.filter(x => x.props.isInteractive)
+    expect(charts.length).toBeGreaterThan(5)
+    for (const { props } of charts) {
+      expect(props.width).toBeLessThanOrEqual(cols * 8)
+      const [w, h] = /viewBox="0 0 (\d+) (\d+)"/.exec(props.source)!.slice(1).map(Number)
+      // The box has the drawing's own shape: no blank above and below it.
+      expect(Math.abs(props.height - (h! * props.width) / w!)).toBeLessThanOrEqual(2)
+    }
+    const calls = charts.find(x => /缓存命中/.test(x.props.alt))
+    expect(calls.props.source).toContain('100%')
+    await ui.unmount()
+  }
+  VALUES.settings = prev
+})

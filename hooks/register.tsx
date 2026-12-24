@@ -1033,12 +1033,49 @@ async function refreshLive($: EngineInterface, withParts = false, force = false)
     if (u.rateLimits.length > 0) await saveLimits($, lv.limits)
     // Unchanged readings are published once a minute, for the countdowns.
     const isSame = prev !== null && lv.updatedAt - prev.updatedAt < 55000 && JSON.stringify({ ...lv, updatedAt: 0 }) === JSON.stringify({ ...prev, updatedAt: 0 })
+    if (!force) await scrollRest($)
     if (force || !isSame) await update($, live, () => lv)
     void checkAlerts($, lv).catch(() => {})
     return lv
   } catch {
     return await read($, live)
   }
+}
+
+// Every row a person scrolls makes the engine ask for the pane again, and the
+// app then moves the pane to where the engine says it is: a late answer pulls
+// it back. So a scroll is answered with the tree drawn last (`dashboard()`),
+// and new figures wait until the scrolling rests.
+const SCROLL_REST = 1200
+let scrolledAt = 0
+const scrollLog: { at: number; id: string; offset: number; isKept: boolean }[] = [] // for /tokens scroll
+
+async function scrollRest($: EngineInterface): Promise<void> {
+  for (let i = 0; i < 20 && Date.now() - scrolledAt < SCROLL_REST; i++) await $.clock.sleep(300)
+}
+
+function noteScroll(id: string, offset: number, isKept: boolean): void {
+  const last = scrollLog.findLast(r => r.id === id)
+  if (last?.offset === offset) return
+  const at = Date.now()
+  if (last) scrolledAt = at
+  scrollLog.push({ at, id, offset, isKept })
+  if (scrollLog.length > 80) scrollLog.shift()
+}
+
+// The rows the pane went through; a jump down right after a move up is marked.
+function scrollText(): string {
+  if (scrollLog.length < 2) return '还没有滚动记录：在面板里滚动几下再试。'
+  const out: string[] = []
+  scrollLog.forEach((r, i) => {
+    const prev = scrollLog.slice(0, i).findLast(p => p.id === r.id)
+    if (!prev) return
+    const before = scrollLog.slice(0, scrollLog.indexOf(prev)).findLast(p => p.id === r.id)
+    const by = r.offset - prev.offset
+    const isBack = !!before && prev.offset < before.offset && by >= 2 && r.at - prev.at < 1500
+    out.push(`${new Date(r.at).toTimeString().slice(0, 8)}.${String(r.at % 1000).padStart(3, '0')}  ${prev.offset} → ${r.offset}（${by > 0 ? '+' : ''}${by}）${r.isKept ? '' : ' 重画'}${isBack ? '  ← 被拉回' : ''}`)
+  })
+  return ['面板滚动记录（行）', ...out.slice(-40)].join('\n')
 }
 
 // Publishes a snapshot, unless it says what the last one did: each write draws
@@ -1048,6 +1085,7 @@ async function publish($: EngineInterface, snap: Stats, force = false): Promise<
   const said = (x: Stats) => JSON.stringify({ ...x, updatedAt: 0, spend5h: { ...x.spend5h, start: 0 }, spend7d: { ...x.spend7d, start: 0 } })
   const prev = await read($, stats)
   if (!force && prev && snap.updatedAt - prev.updatedAt < QUIET_MAX && said(prev) === said(snap)) return
+  if (!force) await scrollRest($)
   await update($, stats, () => snap)
 }
 
@@ -1373,7 +1411,10 @@ const KINDS = ['input', 'cacheWrite', 'cacheRead', 'output'] as const
 const ACCENT = '#E07A54'
 const CARD_H = 176
 const SLIM_H = 46 // the slim card's height
-const COL_PX = 13 // desktop px per reported column, measured
+const COL_PX = 13 // desktop px per reported column of the band, measured
+// The pane's: CSS px a column (707 px at 88 columns). A measure taken from a
+// screenshot has to be divided by the display's scale first.
+const PANE_COL_PX = 8
 const CARD_MIN_W = 480 // below this the card is laid out at 480 and scaled down
 const CARD_BASE_W = 640 // above this the card also grows: laid out narrower, drawn larger
 const CARD_MAX_ZOOM = 1.25
@@ -1768,6 +1809,7 @@ function tipLayer(tips: Tip[], W: number, H: number): { css: string; layer: stri
 // pane shrinks an Svg drawn taller than about 230 px to fit (keeping its
 // aspect), so the zoom stops where a chart would pass SVG_MAX_H.
 const CHART_BASE_W = 440
+const CHART_MIN_W = 400 // below this a chart is laid out at 400 and scaled down
 const CHART_MAX_ZOOM = 1.1 // the tallest charts allow no more, and one scale keeps their type alike
 const SVG_MAX_H = 216
 let chartZoom = 1
@@ -1779,9 +1821,9 @@ let lastChartH = 0
 const drawnH = () => Math.round(lastChartH * chartZoom)
 
 function fitChart(width: number, make: (W: number) => string): string {
-  chartZoom = Math.max(1, Math.min(CHART_MAX_ZOOM, width / CHART_BASE_W))
+  chartZoom = width < CHART_MIN_W ? width / CHART_MIN_W : Math.max(1, Math.min(CHART_MAX_ZOOM, width / CHART_BASE_W))
   let svg = make(Math.round(width / chartZoom))
-  if (lastChartH * chartZoom > SVG_MAX_H) {
+  if (chartZoom > 1 && lastChartH * chartZoom > SVG_MAX_H) {
     chartZoom = Math.max(1, SVG_MAX_H / lastChartH)
     svg = make(Math.round(width / chartZoom))
   }
@@ -2077,6 +2119,7 @@ function fmtSpan(ms: number): string {
 }
 
 const LIFE_MIN_CELL = 14
+const LIFE_MAX_CELL = 20
 
 // The five lifetime figures in one row of equal columns, type scaled to fit.
 function lifeStatsSvg(items: [string, string, string?][], W: number): string {
@@ -2117,16 +2160,20 @@ function lifeValues(life: Life, mode: 'day' | 'week' | 'total'): number[] {
 // LIFE_WEEKS weeks. Drawn at the pane's own width (no zoom) so 53 columns stay
 // legible; each active day gets a one-line tooltip to keep the source small.
 function lifeSvg(life: Life, W: number, mode: 'day' | 'week' | 'total', withTips = true): string {
-  // As many whole weeks as fit with cells of at least LIFE_MIN_CELL px; the newest are kept.
+  // As many weeks as fill the width with full-size cells; more, in smaller
+  // cells down to LIFE_MIN_CELL, only when there is use that far back.
   const gap = 3
-  const fit = Math.floor((W + gap) / (LIFE_MIN_CELL + gap))
-  const weeks = Math.max(4, Math.min(Math.ceil(life.days.length / 7), fit))
+  const fitAt = (size: number) => Math.floor((W + gap) / (size + gap))
+  const all = Math.ceil(life.days.length / 7)
+  const firstUsed = life.days.findIndex(d => d.tokens > 0)
+  const used = firstUsed < 0 ? 0 : all - Math.floor(firstUsed / 7)
+  const weeks = Math.max(4, Math.min(all, fitAt(LIFE_MIN_CELL), Math.max(used, fitAt(LIFE_MAX_CELL))))
   const from = Math.max(0, (Math.ceil(life.days.length / 7) - weeks) * 7)
   const days = life.days.slice(from)
   const vals = lifeValues(life, mode).slice(from)
   const cols = Math.ceil(days.length / 7)
   const top = 20, labelW = 0
-  const cell = Math.max(3, Math.min(20, (W - labelW - gap * (cols - 1)) / cols))
+  const cell = Math.max(3, Math.min(LIFE_MAX_CELL, (W - labelW - gap * (cols - 1)) / cols))
   const gridW = cols * cell + (cols - 1) * gap
   const x0 = labelW + Math.max(0, (W - labelW - gridW) / 2)
   const gridH = 7 * cell + 6 * gap
@@ -2256,66 +2303,66 @@ function hourSvg(row: HeatCell[], W: number, now: number, metric: 'tokens' | 'co
   return chartSvg(W, H, body + marks, tips, markCss(tips.length), areaGrad('ha', ACCENT, 0.5, 0.04))
 }
 
-// This session's calls: a bar of output speed per call, and a dot for its
-// first-token time on its own scale (right axis); slow or low-cache calls are
-// tinted. Every call has a tooltip.
+// This session's calls by cache hit, 0 to 100%: what a call costs follows it.
+// A call under LOW_HIT gets a dot and its cost; speed and first-token time are
+// in the tooltips and the table.
 function callsSvg(list: Call[], W: number): string {
-  const left = 44, right = 44, top = 12, bottom = 20
+  const left = 44, right = 12, top = 20, bottom = 22
   const H = Math.max(150, tipHeight(6, true) + 8)
   const plotW = W - left - right, plotH = H - top - bottom, base = top + plotH
   // The points spread over the whole width, however few calls there are.
   const n = Math.max(list.length, 1)
   const slot = plotW / n
-  const maxT = Math.max(1, ...list.map(c => c.tokensPerSecond ?? 0))
-  const maxF = Math.max(1000, ...list.map(c => c.ttftMs ?? 0))
   let body = ''
   let marks = ''
   const tips: Tip[] = []
   for (const f of [0, 0.5, 1]) {
     const y = base - f * plotH
     body += `<line x1="${left}" x2="${W - right}" y1="${f1(y)}" y2="${f1(y)}" stroke="${f === 0 ? UI.borderStrong : T_LINE}"${f > 0 ? ' stroke-dasharray="2 4"' : ''}/>`
-    body += `<text class="ax" x="${left - 7}" y="${f1(y + 3.5)}" text-anchor="end">${f === 0 ? '0' : Math.round(maxT * f)}</text>`
-    body += `<text class="ax" x="${W - right + 7}" y="${f1(y + 3.5)}">${f === 0 ? '' : fmtMs(maxF * f)}</text>`
+    body += `<text class="ax" x="${left - 7}" y="${f1(y + 3.5)}" text-anchor="end">${f * 100}%</text>`
   }
-  body += `<text class="ax" x="${left}" y="${H - 5}" style="fill:${UI.good}">━ tok/s</text><text class="ax" x="${W - right}" y="${H - 5}" text-anchor="end" style="fill:${UI.infoLight}">┅ 首字</text>`
   const cxOf = (i: number) => left + i * slot + slot / 2
-  const yT = (v: number) => base - (v / maxT) * plotH
-  const yF = (v: number) => base - (v / maxF) * plotH
-  const speed: Pt[] = []
-  const ttft: Pt[] = []
-  list.forEach((c, i) => {
-    if (c.tokensPerSecond !== null) speed.push([cxOf(i), yT(c.tokensPerSecond)])
-    if (c.ttftMs !== null) ttft.push([cxOf(i), yF(c.ttftMs)])
-  })
-  body += `<path d="${areaPath(speed, base)}" fill="url(#cg)"/>`
-  body += `<path d="${monoPath(speed)}" fill="none" stroke="${UI.good}" stroke-width="2" stroke-linejoin="round"/>`
-  body += `<path d="${monoPath(ttft)}" fill="none" stroke="${UI.infoLight}" stroke-opacity="0.8" stroke-width="1.4" stroke-dasharray="4 3"/>`
+  const yH = (v: number) => base - (Math.max(0, Math.min(100, v)) / 100) * plotH
+  const hits: Pt[] = []
+  list.forEach((c, i) => { if (c.stepHit !== null) hits.push([cxOf(i), yH(c.stepHit)]) })
+  body += `<path d="${areaPath(hits, base)}" fill="url(#cg)"/>`
+  body += `<path d="${monoPath(hits)}" fill="none" stroke="${UI.cache}" stroke-width="2" stroke-linejoin="round"/>`
+  if (hits.length === 1) body += `<circle cx="${f1(hits[0]![0])}" cy="${f1(hits[0]![1])}" r="3.2" fill="${UI.cache}"/>`
+  // The first and last calls' times.
+  if (list.length > 0) body += `<text class="ax" x="${left}" y="${H - 6}">${fmtClock(list[0]!.at)}</text>`
+  if (list.length > 1) body += `<text class="ax" x="${W - right}" y="${H - 6}" text-anchor="end">${fmtClock(list[list.length - 1]!.at)}</text>`
+  let labelEnd = 0
   list.forEach((c, i) => {
     const cx = cxOf(i)
     const slow = c.ttftMs !== null && c.ttftMs >= SLOW_TTFT
     const miss = c.stepHit !== null && c.stepHit < LOW_HIT
-    // Only the calls worth a look get a dot of their own.
-    if (slow && c.ttftMs !== null) body += `<circle cx="${f1(cx)}" cy="${f1(yF(c.ttftMs))}" r="3.2" fill="${UI.danger}"/>`
-    if (miss && c.tokensPerSecond !== null) body += `<circle cx="${f1(cx)}" cy="${f1(yT(c.tokensPerSecond))}" r="3.2" fill="${UI.warn}"/>`
-    const dots: [number, string][] = []
-    if (c.tokensPerSecond !== null) dots.push([yT(c.tokensPerSecond), UI.good])
-    if (c.ttftMs !== null) dots.push([yF(c.ttftMs), UI.infoLight])
-    marks += hoverMark(i, cx, top, base, dots)
+    if (miss) {
+      const y = yH(c.stepHit!)
+      body += `<circle cx="${f1(cx)}" cy="${f1(y)}" r="3.6" fill="${UI.warn}" stroke="${UI.bg}" stroke-width="1.5"/>`
+      const label = callUsd(c.cost ?? 0)
+      const half = label.length * 3.6
+      const x = Math.max(left + half, Math.min(W - right - half, cx))
+      if (x - half > labelEnd) {
+        body += `<text x="${f1(x)}" y="${f1(y - 9)}" text-anchor="middle" font-size="11.5" font-weight="700" fill="${UI.warn}" stroke="${UI.bg}" stroke-width="4" stroke-linejoin="round" paint-order="stroke">${label}</text>`
+        labelEnd = x + half + 4
+      }
+    }
+    marks += hoverMark(i, cx, top, base, c.stepHit !== null ? [[yH(c.stepHit), miss ? UI.warn : UI.cache]] : [])
     body += `<rect id="h${i}" class="hv" x="${f1(left + i * slot)}" y="${top}" width="${f1(slot)}" height="${plotH}" fill="#FFFFFF" fill-opacity="0"/>`
     tips.push({
       x: cx, top, bottom: base, side: slot / 2,
       title: `${fmtClock(c.at)} · ${c.model.replace(/^claude-/, '')}`,
       rows: [
+        { label: '缓存命中', value: c.stepHit !== null ? `${c.stepHit.toFixed(1)}%` : '—', color: miss ? UI.warn : UI.cache },
+        { label: '新输入 / 缓存', value: `${fmtTokens(c.newTokens)} / ${fmtTokens(c.cachedTokens)}` },
         { label: '首字', value: fmtMs(c.ttftMs), color: slow ? UI.danger : undefined },
         { label: '输出速度', value: c.tokensPerSecond !== null ? `${c.tokensPerSecond.toFixed(1)} tok/s` : '—' },
         { label: '输出 / 耗时', value: `${fmtTokens(c.outputTokens)} / ${fmtMs(c.durationMs)}` },
-        { label: '新输入 / 缓存', value: `${fmtTokens(c.newTokens)} / ${fmtTokens(c.cachedTokens)}` },
-        { label: '缓存命中', value: c.stepHit !== null ? `${c.stepHit.toFixed(1)}%` : '—', color: miss ? UI.warn : undefined },
       ],
       note: `API 等值 ≈ ${fmtUsd(c.cost ?? 0)}`,
     })
   })
-  return chartSvg(W, H, body + marks, tips, markCss(tips.length), areaGrad('cg', UI.good, 0.38, 0.03))
+  return chartSvg(W, H, body + marks, tips, markCss(tips.length), areaGrad('cg', UI.cache, 0.38, 0.03))
 }
 
 // The context window by category: one stacked bar, then a legend row per part.
@@ -2584,6 +2631,7 @@ const TOKENS_HELP = [
   '/tokens clients      近 30 天按客户端（桌面 / CLI / IDE / SDK）',
   '/tokens calls        本会话调用明细（首字延迟、速度、缓存）',
   '/tokens report       复制 Markdown 报告并存到 ~/Downloads',
+  '/tokens scroll       面板最近的滚动记录（排查滚轮被拉回）',
   '/tokens csv          导出近 90 天每日用量 CSV 到 ~/Downloads',
   '文字查询都只在本地计算，不发模型请求、不占额度。',
 ].join('\n')
@@ -2603,6 +2651,7 @@ async function tokensQuery($: EngineInterface, args: string, surface?: string): 
   if (/^(calls?|steps?|调用|明细)$/.test(a)) return callsText(await read($, calls))
   if (/^(report|md|报告)$/.test(a)) return copyReport($, surface)
   if (/^(csv|export|导出)$/.test(a)) return exportCsv($)
+  if (/^(scroll|滚动)$/.test(a)) return scrollText()
   if (/^(help|\?|帮助)$/.test(a)) return TOKENS_HELP
   return null
 }
@@ -2782,8 +2831,10 @@ export const register: Register = on => {
         ttftMs: firstAt ? firstAt - t0 : null,
         cost: totalOf(costOf(String(u.model || e.model), u).c),
       }
-      await update($, call, prev => ({ ...c, turnMs: prev?.turnMs ?? null }))
-      await update($, calls, prev => [...(prev ?? []), c].slice(-CALL_LOG))
+      // The step's own stream never waits for a scroll to rest.
+      const noted = noteCall($, c)
+      if (Date.now() - scrolledAt >= SCROLL_REST) await noted
+      else void noted.catch(() => {})
       void refreshLive($).catch(() => {})
     }
     return r
@@ -2998,7 +3049,36 @@ async function placeCard($: EngineInterface): Promise<string> {
   return r.isPlaced ? '已在对话中放入实时用量卡。' : `没能放入用量卡：${r.reason}`
 }
 
+async function noteCall($: EngineInterface, c: Call): Promise<void> {
+  await scrollRest($)
+  await update($, call, prev => ({ ...c, turnMs: prev?.turnMs ?? null }))
+  await update($, calls, prev => [...(prev ?? []), c].slice(-CALL_LOG))
+}
+
+// The tree each site drew last, and what it was drawn from.
+const drawn = new Map<string, { key: string; tree: any }>()
+
+// Draws the pane, or hands back the last tree when only the scroll moved. The
+// state is read either way: that is what has the engine ask again on a write.
 async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Promise<any> {
+  if (e.component !== 'Pane' || !PANE_IDS.includes(e.requestId)) return drawDashboard($, e, next)
+  const s = await read($, stats)
+  const lv = await read($, live)
+  const c = await read($, call)
+  const list = await read($, calls)
+  const { scroll, isFocused, isPromptCovered, view, ...props } = e.props ?? {}
+  const site = `${e.surface}:${e.requestId}`
+  const key = JSON.stringify([props, await read($, settings), s, lv, c?.at, c?.turnMs, list?.length, list?.[list.length - 1]?.at, Math.floor(Date.now() / 60000)])
+  const last = drawn.get(site)
+  const isKept = last?.key === key
+  if (isNum(scroll?.offset)) noteScroll(site, scroll.offset, isKept)
+  if (isKept) return last!.tree
+  const tree = await drawDashboard($, e, next)
+  drawn.set(site, { key, tree })
+  return tree
+}
+
+async function drawDashboard($: EngineInterface, e: any, next: (e: any) => any): Promise<any> {
   // A usage card placed in the conversation draws the same dashboard, without
   // the settings; an older card gives way to the newest one.
   const isRow = e.component === 'Placed'
@@ -3105,7 +3185,7 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
 
   // Charts are laid out at the pane's real width so their text stays 1:1.
   const cols = typeof (e.props as any)?.bodyColumns === 'number' ? (e.props as any).bodyColumns : 60
-  const chartW = Math.max(360, Math.min(1600, Math.round(cols * COL_PX - 32)))
+  const chartW = Math.max(280, Math.min(1600, cols * PANE_COL_PX - 6))
   const rangeDays = prefs.range
   const rg = s?.ranges?.find(r => r.days === rangeDays) ?? s?.ranges?.[0] ?? null
   const rangeName = (n: number) => (n === 7 ? '近 1 周' : n === 30 ? '近 1 月' : n === 90 ? '近 3 月' : `近 ${n} 天`)
@@ -3435,9 +3515,9 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
       const miss = filterCalls(callList, 'lowcache').length
       // The dock is too narrow for every column: there the table keeps the
       // seven that matter, and the rest stay in the chart's tooltips.
-      const isNarrow = chartW < 700
+      const isNarrow = chartW < 520
       const modelIds = [...new Set(callList.map(c => shortModel(c.model)))]
-      const hasModels = !isNarrow && modelIds.length > 1
+      const hasModels = chartW >= 620 && modelIds.length > 1
       const cols: [string, number, (c: Call) => string][] = [
         ['时间', -5, c => fmtClock(c.at)],
         ...(hasModels ? [['模型', -12, (c: Call) => shortModel(c.model).slice(0, 12)] as [string, number, (c: Call) => string]] : []),
@@ -3464,14 +3544,14 @@ async function dashboard($: EngineInterface, e: any, next: (e: any) => any): Pro
           ) : (
             <Box flexDirection="column" gap={1}>
               <Text size="footnote" tabular>
-                <Text dimColor>平均 </Text><Text color={UI.good} bold>{a.tps !== null ? Math.round(a.tps) : '—'} tok/s</Text>
+                <Text dimColor>平均命中 </Text><Text color={UI.cache} bold>{a.hit !== null ? `${a.hit.toFixed(1)}%` : '—'}</Text>
+                <Text dimColor> · </Text><Text color={UI.good} bold>{a.tps !== null ? Math.round(a.tps) : '—'} tok/s</Text>
                 <Text dimColor> · 首字 </Text><Text color={UI.infoLight} bold>{fmtMs(a.ttft)}</Text>
                 {slowest > 0 ? <Text dimColor>（最慢 <Text color={slowest >= SLOW_TTFT ? UI.danger : undefined}>{fmtMs(slowest)}</Text>）</Text> : null}
-                <Text dimColor> · 命中 </Text><Text color={UI.cache} bold>{a.hit !== null ? `${a.hit.toFixed(1)}%` : '—'}</Text>
                 <Text dimColor> · 合计 ≈ </Text><Text color={UI.warn} bold>{fmtUsd(a.cost)}</Text>
                 <Text dimColor> · 每次 ≈ {callUsd(a.cost / callList.length)}{!hasModels && modelIds.length === 1 ? ` · ${modelIds[0]}` : ''}</Text>
               </Text>
-              {Svg && <Svg source={fitChart(chartW, W => callsSvg(callList, W))} width={chartW} height={drawnH()} alt="本会话每次调用的输出速度与首字延迟" isInteractive />}
+              {Svg && <Svg source={fitChart(chartW, W => callsSvg(callList, W))} width={chartW} height={drawnH()} alt="本会话每次调用的缓存命中率，命中低的标出费用" isInteractive />}
               {/* One Box a column, so the columns line up whatever the font makes of CJK. */}
               {listed.length === 0 ? <Text mono dimColor>（没有符合条件的调用）</Text> : (
                 <Box flexDirection="row" columnGap={2} overflowX="scroll">
