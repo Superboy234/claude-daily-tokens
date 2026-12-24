@@ -91,12 +91,12 @@ const CALLS = [
 ]
 const ORDER = ['limits', 'context', 'today', 'calls', 'week', 'estimate', 'value', 'life', 'heat', 'trend', 'rank']
 const SET = (o: Record<string, unknown> = {}) => ({
-  shape: 'settings-9',
+  shape: 'settings-10',
   value: {
     openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
     heatGrain: 'hour', stripItems: ['tps', 'ttft', 'ctx', 'hit', 'five_hour', 'seven_day'], hidden: [], page: 'all', settingsTab: 'general', lifeMode: 'day',
     alerts: [80, 95], notify: false, extras: ['statusline', 'beside', 'menu'], callFilter: 'all',
-    order: ORDER, limitStyle: 'ring', cardStyle: 'full', ...o,
+    order: ORDER, limitStyle: 'ring', cardStyle: 'full', fx: 'off', ...o,
   },
 })
 const VALUES: Record<string, unknown> = {
@@ -838,4 +838,43 @@ test('charts are as wide as the pane, and the call chart is about the cache', as
     await ui.unmount()
   }
   VALUES.settings = prev
+})
+
+test('big figures carry the effect the setting picks, and move only when they change', async ($: any, on: any) => {
+  const prev = VALUES.settings
+  seed(on)
+  const card = { plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 100 }, surface: 'desktop' }
+  const draw = async (what: any, fx: string) => {
+    VALUES.settings = SET({ page: 'all', plan: 100, fx })
+    const ui = await $.ui.mount(what)
+    const out = ((await ui.findAll({ type: 'Svg' })) as any[]).map(x => x.props)
+    await ui.unmount()
+    return out
+  }
+  for (const what of [card, { ...PANE, surface: 'desktop' }]) {
+    const all = (list: any[]) => list.map(p => p.source).join('')
+    expect(all(await draw(what, 'off'))).not.toContain('id="b')
+    const still = all(await draw(what, 'still'))
+    expect(still).toContain('filter id="b')
+    expect(still).not.toContain('@keyframes')
+    // First drawing: every figure is new, so the light sweeps over it.
+    expect(all(await draw(what, 'motion'))).toContain('class="fxs"')
+  }
+  const figs = (await draw({ ...PANE, surface: 'desktop' }, 'still')).filter(p => /^≈ \$428\.57$/.test(p.alt))
+  expect(figs.length).toBe(1)
+  // Some time later the same figures are at rest.
+  const later = Date.now() + 1700
+  while (Date.now() < later) await null
+  expect((await draw(card, 'motion')).map(p => p.source).join('')).not.toContain('class="fxs"')
+  VALUES.settings = prev
+})
+
+test('the card is no wider than its slot', async ($: any, on: any) => {
+  seed(on)
+  for (const cols of [60, 100, 160]) {
+    const ui = await $.ui.mount({ plugin: 'daily-tokens', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: cols }, surface: 'desktop' })
+    const svg = await ui.find({ type: 'Svg' })
+    expect(svg.props.width).toBeLessThanOrEqual(cols * 8.7)
+    await ui.unmount()
+  }
 })

@@ -55,11 +55,13 @@ const SETTINGS_TABS: [Settings['settingsTab'], string][] = [['general', '通用'
 // How the pane draws a limit window, and how tall the card above the prompt is.
 const LIMIT_STYLES: [Settings['limitStyle'], string][] = [['ring', '圆环'], ['cells', '分段格'], ['line', '单行']]
 const CARD_STYLES: [Settings['cardStyle'], string][] = [['full', '完整'], ['slim', '精简']]
+// Effects on the big figures: none, a gradient with a glow, or also a sweep of light when they change.
+const FX_STYLES: [Settings['fx'], string][] = [['off', '关'], ['still', '静态'], ['motion', '动态']]
 const DEFAULT_SETTINGS: Settings = {
   openOnStart: false, showBand: true, range: 30, heatMetric: 'tokens', stripPeriod: 1, plan: 0,
   heatGrain: 'hour', stripItems: STRIP_ITEMS.map(([k]) => k), hidden: [], page: 'overview', settingsTab: 'general', lifeMode: 'day',
   alerts: [80, 95], notify: false, extras: ['statusline', 'beside', 'menu'], callFilter: 'all',
-  order: SECTION_KEYS, limitStyle: 'ring', cardStyle: 'full',
+  order: SECTION_KEYS, limitStyle: 'ring', cardStyle: 'full', fx: 'motion',
 }
 // Reminder thresholds the pane offers, in percent used of a limit window.
 const ALERT_STEPS = [50, 70, 80, 90, 95]
@@ -85,7 +87,7 @@ function forPlan(lv: Live | null, plan: number): Live | null {
 }
 const STRIP_PERIODS = [1, 7, 30, 90]
 const STRIP_LABEL: Record<number, string> = { 1: '今日', 7: '近 1 周', 30: '近 1 月', 90: '近 3 月' }
-const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-9' })
+const settings = atom({ plugin: 'daily-tokens', key: 'settings' } as const, DEFAULT_SETTINGS, { shape: 'settings-10' })
 const SETTINGS_KEY = 'settings-1' // in $.store, shared by every session
 const RANGES = [7, 30, 90]
 
@@ -955,6 +957,7 @@ function cleanSettings(v: any): Settings {
     order: cleanOrder(o.order),
     limitStyle: LIMIT_STYLES.some(([v]) => v === o.limitStyle) ? o.limitStyle : DEFAULT_SETTINGS.limitStyle,
     cardStyle: o.cardStyle === 'slim' ? 'slim' : 'full',
+    fx: FX_STYLES.some(([v]) => v === o.fx) ? o.fx : DEFAULT_SETTINGS.fx,
   }
 }
 
@@ -1411,14 +1414,17 @@ const KINDS = ['input', 'cacheWrite', 'cacheRead', 'output'] as const
 const ACCENT = '#E07A54'
 const CARD_H = 176
 const SLIM_H = 46 // the slim card's height
-const COL_PX = 13 // desktop px per reported column of the band, measured
+// Desktop px per reported column of the band, measured in a 150% screenshot, so
+// in device px like the character widths fitStrip() compares it with.
+const COL_PX = 13
+const CARD_COL_PX = 8.6 // the same column in CSS px, which an Svg's width is in
 // The pane's: CSS px a column (707 px at 88 columns). A measure taken from a
 // screenshot has to be divided by the display's scale first.
 const PANE_COL_PX = 8
 const CARD_MIN_W = 480 // below this the card is laid out at 480 and scaled down
-const CARD_BASE_W = 640 // above this the card also grows: laid out narrower, drawn larger
-const CARD_MAX_ZOOM = 1.25
-const MUTED = '#7E7B74'
+const CARD_BASE_W = 880 // above this the card also grows: laid out narrower, drawn larger
+const CARD_MAX_ZOOM = 1.1
+const MUTED = '#8F8C84'
 
 // Unified dark design-system tokens (Warm Obsidian + Terracotta)
 const UI = {
@@ -1534,7 +1540,8 @@ function miniBar(pct: number, cells = 10): string {
 }
 
 // A ring gauge: used share, the projected share at reset as a faint arc.
-function ringSvg(pct: number, projected: number | null, label: string): string {
+// Drawn at 80 px, two thirds of its own size, so its type is large here.
+function ringSvg(pct: number, projected: number | null, key: string, fx: Fx): string {
   const R = 45, C = 2 * Math.PI * R
   const col = levelColor(pct)
   const used = Math.min(100, Math.max(0, pct)) / 100
@@ -1551,8 +1558,8 @@ function ringSvg(pct: number, projected: number | null, label: string): string {
     s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${col}" stroke-opacity="0.16" stroke-width="14" stroke-linecap="round" stroke-dasharray="${Math.max(0.5, used * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"/>`
     s += `<circle cx="60" cy="60" r="${R}" fill="none" stroke="${col}" stroke-width="9.5" stroke-linecap="round" stroke-dasharray="${Math.max(0.5, used * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 60 60)"/>`
   }
-  s += `<text x="60" y="63" text-anchor="middle" font-size="25" font-weight="700" fill="${col}" style="font-variant-numeric:tabular-nums">${Math.round(pct)}<tspan font-size="13" font-weight="600" dx="1">%</tspan></text>`
-  s += `<text x="60" y="80" text-anchor="middle" font-size="10.5" font-weight="500" letter-spacing="0.8" fill="${T_DIM}">已用</text>`
+  s += fxCss(fx) + figText('r', 60, 64, `${Math.round(pct)}%`, 27, col, fxNow(`ring:${key}`, String(Math.round(pct)), fx), { anchor: 'middle', hot: pct >= 90 })
+  s += `<text x="60" y="84" text-anchor="middle" font-size="15" font-weight="500" fill="${T_DIM}">已用</text>`
   return s + '</svg>'
 }
 
@@ -1576,7 +1583,7 @@ function cellsSvg(pct: number, projected: number | null): string {
 
 // The slim card: speed, context and the limit windows as one row of meters,
 // about a quarter as tall as the full card.
-function slimCardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
+function slimCardSvg({ s, lv, c, now, width, zoom = 1, fx }: CardData): string {
   const W = Math.max(CARD_MIN_W, Math.round(width)), H = SLIM_H
   type Meter = { label: string; value: string; color: string; pct: number | null; note: string; hot?: boolean; to?: number | null }
   const ctx = lv?.contextPercent ?? null
@@ -1596,17 +1603,17 @@ function slimCardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
   // The speed has no bar, so it takes half a slot; the last meter needs no gap (14).
   const slot = (W - 32 + 14) / (meters.length - 0.5)
   let g = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${Math.round(W * zoom)}" height="${Math.round(H * zoom)}" font-family="${FONT}">`
-  g += `<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="${UI.bg}" stroke="${UI.border}"/>`
+  g += `<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="${UI.bg}" stroke="${UI.border}"/>` + fxCss(fx)
   let x = 16
-  for (const m of meters) {
+  for (const [i, m] of meters.entries()) {
     const w = (m.pct === null ? slot / 2 : slot) - 14
     const num = 'style="font-variant-numeric:tabular-nums"'
     if (m.pct === null) {
       // The speed names itself by its unit; under it, the first token's time.
-      g += `<text x="${f1(x)}" y="22" font-size="15" font-weight="700" fill="${m.color}" ${num}>${esc(m.value)}<tspan font-size="11" font-weight="500" fill="${T_DIM}" dx="3">${esc(m.note)}</tspan></text>`
+      g += figText(`m${i}`, x, 22, m.value, 15, m.color, fxNow(`slim:${i}`, m.value, fx), { tail: `<tspan font-size="11" font-weight="500" fill="${T_DIM}" dx="3">${esc(m.note)}</tspan>` })
       g += `<text x="${f1(x)}" y="37" font-size="10.5" fill="${c?.ttftMs != null && c.ttftMs >= SLOW_TTFT ? UI.warn : T_DIM}" ${num}>${esc(m.label)}</text>`
     } else {
-      g += `<text x="${f1(x)}" y="22" font-size="11" font-weight="500" fill="${T_DIM}">${esc(m.label)}<tspan font-size="15" font-weight="700" fill="${m.color}" dx="5" ${num}>${esc(m.value)}</tspan></text>`
+      g += `<text x="${f1(x)}" y="22" font-size="11" font-weight="500" fill="${T_DIM}">${esc(m.label)}</text>` + figText(`m${i}`, x + textW(m.label, 11) + 6, 22, m.value, 15, m.color, fxNow(`slim:${m.label}`, m.value, fx), { hot: m.hot })
       g += `<text x="${f1(x + w)}" y="22" text-anchor="end" font-size="10.5" fill="${m.hot ? UI.danger : T_DIM}" ${num}>${esc(m.note)}</text>`
       g += `<rect x="${f1(x)}" y="31" width="${f1(w)}" height="5" rx="2.5" fill="${UI.track}"/>`
       if (m.to != null && m.to > m.pct) g += `<rect x="${f1(x)}" y="31" width="${f1((w * Math.min(100, m.to)) / 100)}" height="5" rx="2.5" fill="${m.hot ? UI.danger : m.color}" fill-opacity="0.3"/>`
@@ -1618,11 +1625,11 @@ function slimCardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
 }
 
 // The dense "latest call" card, drawn as one picture so it lays out exactly.
-type CardData = { s: Stats | null; lv: Live | null; c: Call | null; now: number; width: number; zoom?: number }
+type CardData = { s: Stats | null; lv: Live | null; c: Call | null; now: number; width: number; zoom?: number; fx: Fx }
 
 // Laid out for the width it is given (not scaled from a fixed design), so the
 // tiles, bars and limit row use the whole slot at any window size.
-function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
+function cardSvg({ s, lv, c, now, width, zoom = 1, fx }: CardData): string {
   const W = Math.max(CARD_MIN_W, Math.round(width)), H = CARD_H
   const compact = W < 640
   const fg = T_FG, dim = T_DIM, line = UI.border, tileBg = UI.bgTile
@@ -1644,7 +1651,7 @@ function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
   g += `<linearGradient id="cbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${UI.bgTop}"/><stop offset="100%" stop-color="${UI.bg}"/></linearGradient>`
   g += `<clipPath id="ctxClip"><rect x="${bx}" y="${by}" width="${bw}" height="8" rx="4"/></clipPath>`
   g += `</defs>`
-  g += `<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="url(#cbg)" stroke="${line}"/>`
+  g += fxCss(fx) + `<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="url(#cbg)" stroke="${line}"/>`
   g += `<line x1="14" y1="1.5" x2="${W - 14}" y2="1.5" stroke="#FFFFFF" stroke-opacity="0.06"/>`
 
   // header
@@ -1684,7 +1691,7 @@ function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
     g += `<rect x="${x}" y="35" width="${tw}" height="61" rx="9" fill="${tileBg}" stroke="${UI.borderSubtle}"/>`
     g += `<circle cx="${x + 14.5}" cy="46.5" r="2.5" fill="${dot}"/>`
     g += t(x + 21, 50, label, `font-size="11" font-weight="500" fill="${dim}"`)
-    g += `<text x="${x + 12}" y="74" font-size="${compact ? 19.5 : 21.5}" font-weight="700" fill="${color}" style="font-variant-numeric:tabular-nums">${esc(value)}${unit ? `<tspan font-size="12" font-weight="500" fill="${dim}" dx="4">${unit}</tspan>` : ''}</text>`
+    g += figText(`t${i}`, x + 12, 74, value, compact ? 19.5 : 21.5, color, fxNow(`card:${label}`, value, fx), { tail: unit ? `<tspan font-size="12" font-weight="500" fill="${dim}" dx="4">${unit}</tspan>` : '' })
     g += t(x + 12, 89, sub, `font-size="${compact ? 10.5 : 11}" fill="${dim}" style="font-variant-numeric:tabular-nums"`)
   })
 
@@ -1726,7 +1733,7 @@ function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
     // Where the window is heading at its average rate, behind the fill.
     if (o.projected !== null && o.projected > l.percentUsed) g += `<rect x="${barX}" y="${ry + 6.5}" width="${((barW * Math.min(100, o.projected)) / 100).toFixed(1)}" height="5" rx="2.5" fill="${o.fullAt !== null ? UI.danger : col}" fill-opacity="0.3"/>`
     if (l.percentUsed > 0) g += `<rect x="${barX}" y="${ry + 6.5}" width="${Math.max(4, (barW * Math.min(100, l.percentUsed)) / 100).toFixed(1)}" height="5" rx="2.5" fill="${col}"/>`
-    g += t(barX + barW + 9, ry + 13.5, `${Math.round(l.percentUsed)}%`, `font-size="13.5" font-weight="700" fill="${col}" style="font-variant-numeric:tabular-nums"`)
+    g += figText(`l${l.kind}`, barX + barW + 9, ry + 13.5, `${Math.round(l.percentUsed)}%`, 13.5, col, fxNow(`card:${l.kind}`, String(Math.round(l.percentUsed)), fx), { hot: o.fullAt !== null || l.percentUsed >= 90 })
     g += t(barX + barW + (compact ? 45 : 50), ry + 13.5, fmtReset(o.left, l.kind), `font-size="11" fill="${o.fullAt !== null ? UI.danger : dim}" style="font-variant-numeric:tabular-nums"`)
     lx += slot
   }
@@ -1736,6 +1743,77 @@ function cardSvg({ s, lv, c, now, width, zoom = 1 }: CardData): string {
 
 const esc = (x: string) => x.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
+
+// ---------------------------------------------------------------- text effects
+//
+// Only an Svg can draw text with more than a colour, so the big figures are
+// Svgs where the surface has them. Motion runs a set number of times and only
+// on a figure that has just changed (fxNow), never in a loop.
+
+type Fx = Settings['fx']
+
+const FX_FRESH = 1500 // a redraw this soon after a change keeps the motion going
+const fxSeen = new Map<string, { txt: string; at: number }>()
+
+// The effect for a figure as it stands: motion while its text is new, else
+// still, so the redraw each minute (for the countdowns) does not replay it.
+function fxNow(key: string, txt: string, fx: Fx): Fx {
+  if (fx !== 'motion') return fx
+  const seen = fxSeen.get(key)
+  if (seen?.txt === txt) return Date.now() - seen.at < FX_FRESH ? 'motion' : 'still'
+  fxSeen.set(key, { txt, at: Date.now() })
+  return 'motion'
+}
+
+// `a` mixed with `share` of `b`.
+function mixHex(a: string, b: string, share: number): string {
+  const at = (h: string, i: number) => parseInt(h.slice(i, i + 2), 16)
+  return '#' + [1, 3, 5].map(i => Math.round(at(a, i) * (1 - share) + at(b, i) * share).toString(16).padStart(2, '0')).join('')
+}
+
+const FX_CSS =
+  `<style>@keyframes fxs{to{transform:translateX(450%)}}@keyframes fxp{50%{opacity:.45}}` +
+  `.fxs{transform-box:fill-box;animation:fxs 1.1s .2s ease-in-out 1 both}.fxp{animation:fxp 1.2s ease-in-out 3}` +
+  `@media (prefers-reduced-motion:reduce){.fxs,.fxp{animation:none}}</style>`
+const fxCss = (fx: Fx) => (fx === 'motion' ? FX_CSS : '')
+
+// The width of a bold figure, erring wide: the Svg around it is cut to this.
+const figW = (txt: string, px: number) =>
+  [...txt].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e80 ? 1.02 : /[%MW≈]/.test(ch) ? 0.95 : /[.,: ]/.test(ch) ? 0.3 : 0.63), 0) * px
+
+type FigOpts = { anchor?: 'middle'; tail?: string; hot?: boolean }
+
+// A bold figure. `id` names its gradient, so it must be unique in the Svg;
+// `tail` is markup drawn after it (a unit) without the effect; `hot` blinks a few times.
+function figText(id: string, x: number, y: number, txt: string, px: number, color: string, fx: Fx, o: FigOpts = {}): string {
+  const attrs = `x="${f1(x)}" y="${f1(y)}" font-size="${f1(px)}" font-weight="700"${o.anchor ? ` text-anchor="${o.anchor}"` : ''} style="font-variant-numeric:tabular-nums"`
+  const tail = o.tail ?? ''
+  if (fx === 'off' || txt === '—') return `<text ${attrs} fill="${color}">${esc(txt)}${tail}</text>`
+  const top = mixHex(color, '#FFFFFF', 0.55)
+  const bottom = color === T_FG ? mixHex(T_FG, ACCENT, 0.4) : color
+  let g = `<defs><linearGradient id="g${id}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${f1(y - px * 0.78)}" y2="${f1(y)}"><stop offset="0%" stop-color="${top}"/><stop offset="85%" stop-color="${bottom}"/></linearGradient>` +
+    `<filter id="b${id}" x="-15%" y="-40%" width="130%" height="180%"><feGaussianBlur stdDeviation="${f1(px / 8)}"/></filter></defs>`
+  g += `<g${o.hot && fx === 'motion' ? ' class="fxp"' : ''}>`
+  g += `<text ${attrs} fill="${bottom}" fill-opacity="0.5" filter="url(#b${id})" aria-hidden="true">${esc(txt)}</text>`
+  g += `<text ${attrs} fill="url(#g${id})">${esc(txt)}${tail}</text></g>`
+  if (fx === 'motion') {
+    // A band of light, cut to the letters, from left of the figure to right of it.
+    const w = figW(txt, px), left = o.anchor === 'middle' ? x - w / 2 : x
+    const h = px * 1.3, band = w * 0.35
+    g += `<clipPath id="c${id}"><text ${attrs}>${esc(txt)}</text></clipPath><linearGradient id="s${id}"><stop offset="0%" stop-color="#FFF" stop-opacity="0"/><stop offset="50%" stop-color="#FFF" stop-opacity="0.9"/><stop offset="100%" stop-color="#FFF" stop-opacity="0"/></linearGradient>`
+    g += `<g clip-path="url(#c${id})"><rect class="fxs" x="${f1(left - band - 2)}" y="${f1(y - px)}" width="${f1(band)}" height="${f1(h)}" fill="url(#s${id})"/></g>`
+  }
+  return g
+}
+
+// One figure as an Svg of its own, for a place the pane would put a Text.
+function figSvg(txt: string, px: number, color: string, fx: Fx): { source: string; width: number; height: number } {
+  const width = Math.ceil(figW(txt, px)) + 8, height = Math.round(px * 1.5)
+  return {
+    width, height,
+    source: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" font-family="${FONT}">${fxCss(fx)}${figText('f', 1, px * 1.12, txt, px, color, fx)}</svg>`,
+  }
+}
 
 // ---------------------------------------------------------------- pane charts
 //
@@ -2122,17 +2200,17 @@ const LIFE_MIN_CELL = 14
 const LIFE_MAX_CELL = 20
 
 // The five lifetime figures in one row of equal columns, type scaled to fit.
-function lifeStatsSvg(items: [string, string, string?][], W: number): string {
+function lifeStatsSvg(items: [string, string, string?][], W: number, fx: Fx): string {
   const n = items.length
   const colW = W / n
   const vSize = Math.min(24, ...items.map(([v]) => (colW - 14) / Math.max(1, textW(v, 1))))
   const lSize = Math.min(13, ...items.map(([, l]) => (colW - 10) / Math.max(1, textW(l, 1))))
   const H = Math.round(vSize + lSize + 34)
-  let body = `<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="${UI.bgTop}" stroke="${UI.border}"/>`
+  let body = `${fxCss(fx)}<rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="12" fill="${UI.bgTop}" stroke="${UI.border}"/>`
   items.forEach(([v, l, color], i) => {
     const cx = colW * i + colW / 2
     if (i > 0) body += `<line x1="${f1(colW * i)}" x2="${f1(colW * i)}" y1="14" y2="${H - 14}" stroke="${UI.border}"/>`
-    body += `<text x="${f1(cx)}" y="${f1(14 + vSize)}" text-anchor="middle" font-size="${f1(vSize)}" font-weight="700" fill="${color ?? T_FG}" style="font-variant-numeric:tabular-nums">${esc(v)}</text>`
+    body += figText(`v${i}`, cx, 14 + vSize, v, vSize, color ?? T_FG, fxNow(`life:${l}`, v, fx), { anchor: 'middle' })
     body += `<text x="${f1(cx)}" y="${f1(H - 13)}" text-anchor="middle" font-size="${f1(lSize)}" fill="${T_DIM}">${esc(l)}</text>`
   })
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" font-family="${FONT}">${body}</svg>`
@@ -2893,9 +2971,8 @@ export const register: Register = on => {
     if (s) parts.push({ key: 'today', label: STRIP_LABEL[period] ?? '今日', value: `≈${fmtUsd(periodCost)}`, color: UI.warn })
     if (s?.error) parts.push({ key: 'err', value: s.error, color: UI.danger })
 
-    // The band reports its width in columns; on desktop a column is ~13px.
     const cols = typeof e.props.bodyColumns === 'number' ? e.props.bodyColumns : 80
-    const cardW = Math.max(240, cols * COL_PX - 8)
+    const cardW = Math.max(240, Math.round(cols * CARD_COL_PX) - 8)
     // Wider than the base design: lay out at width/zoom and draw it zoom times
     // larger, so a wide window gets bigger type as well as longer bars.
     const zoom = cardW > CARD_BASE_W ? Math.min(CARD_MAX_ZOOM, cardW / CARD_BASE_W) : 1
@@ -2934,7 +3011,7 @@ export const register: Register = on => {
       <Box flexDirection="column" gap={1}>
         {strip}
         {Svg ? (
-          <Svg key="card" width={cardW} source={(prefs.cardStyle === 'slim' ? slimCardSvg : cardSvg)({ s, lv, c, now, width: cardW / zoom, zoom })} alt="最新调用：速度、上下文、缓存命中与额度" />
+          <Svg key="card" width={cardW} source={(prefs.cardStyle === 'slim' ? slimCardSvg : cardSvg)({ s, lv, c, now, width: cardW / zoom, zoom, fx: prefs.fx })} alt="最新调用：速度、上下文、缓存命中与额度" />
         ) : (
           <Box key="card" flexDirection="column">
             {prefs.cardStyle === 'full' && <Text bold>最新调用 {s ? <Text dimColor>· 第 {s.sessionCalls} 次</Text> : null}</Text>}
@@ -3138,7 +3215,7 @@ async function drawDashboard($: EngineInterface, e: any, next: (e: any) => any):
         alignItems="center"
       >
         {Svg && isCells ? null : Svg ? (
-          <Svg source={ringSvg(l.percentUsed, o.projected, name)} alt={`${name} 已用 ${l.percentUsed}%`} width={80} height={80} />
+          <Svg source={ringSvg(l.percentUsed, o.projected, l.kind, prefs.fx)} alt={`${name} 已用 ${l.percentUsed}%`} width={80} height={80} />
         ) : (
           <Text color={col} bold>{miniBar(l.percentUsed, 12)} {Math.round(l.percentUsed)}%</Text>
         )}
@@ -3163,6 +3240,13 @@ async function drawDashboard($: EngineInterface, e: any, next: (e: any) => any):
         </Box>
       </Box>
     )
+  }
+
+  // A big figure: an Svg with the text effect where there is one, else a Text.
+  const figure = (key: string, value: string, color: string, size: 'heading' | 'title') => {
+    if (!Svg || prefs.fx === 'off' || value === '—') return <Text size={size} weight="bold" color={color} tabular>{value}</Text>
+    const f = figSvg(value, size === 'title' ? 22 : 18, color, fxNow(`fig:${key}`, value, prefs.fx))
+    return <Svg source={f.source} width={f.width} height={f.height} alt={value} />
   }
 
   const section = (title: string, extra?: string) => (
@@ -3322,7 +3406,7 @@ async function drawDashboard($: EngineInterface, e: any, next: (e: any) => any):
       borderColor={accent ? UI.violetBorder : UI.border}
     >
       <Text size="caption" color={accent ? UI.violet : undefined} dimColor={!accent} weight={accent ? 'semibold' : undefined}>{label}</Text>
-      <Text size="heading" weight="bold" color={accent ? UI.violet : UI.good} tabular>{value !== null ? `≈ ${fmtUsd(value)}` : '—'}</Text>
+      {figure(key, value !== null ? `≈ ${fmtUsd(value)}` : '—', accent ? UI.violet : UI.good, 'heading')}
       <Text size="caption" color={sub && planPrice > 0 ? UI.violet : undefined} dimColor={!(sub && planPrice > 0)} weight={sub && planPrice > 0 ? 'semibold' : undefined} tabular>{sub ?? ' '}</Text>
       <Text size="caption" dimColor tabular>{sub2 ?? ' '}</Text>
     </Box>
@@ -3340,7 +3424,7 @@ async function drawDashboard($: EngineInterface, e: any, next: (e: any) => any):
       borderColor={n === rangeDays ? ACCENT : UI.border}
     >
       <Text size="caption" color={n === rangeDays ? ACCENT : undefined} dimColor={n !== rangeDays} weight={n === rangeDays ? 'semibold' : undefined}>{label}</Text>
-      <Text size="heading" weight="bold" color={UI.good} tabular>≈ {fmtUsd(cost)}</Text>
+      {figure(`rt-${n}`, `≈ ${fmtUsd(cost)}`, UI.good, 'heading')}
       <Text size="caption" dimColor tabular>{fmtTokens(tokens)} · {requests.toLocaleString()} 次</Text>
       {n > 1 ? <Text size="caption" dimColor tabular>日均 ≈ {fmtUsd(cost / Math.max(1, active))} · 活跃 {active} 天</Text> : <Text size="caption" dimColor> </Text>}
     </Box>
@@ -3434,15 +3518,15 @@ async function drawDashboard($: EngineInterface, e: any, next: (e: any) => any):
           <Box flexDirection="row" columnGap={3} rowGap={1} flexWrap="wrap" alignItems="flex-end">
             <Box flexDirection="column">
               <Text size="caption" dimColor>总用量</Text>
-              <Text size="title" weight="bold" color={T_FG} tabular>{fmtTokens(todayTokens)}</Text>
+              {figure('td-t', fmtTokens(todayTokens), T_FG, 'title')}
             </Box>
             <Box flexDirection="column">
               <Text size="caption" dimColor>API 等值</Text>
-              <Text size="title" weight="bold" color={UI.good} tabular>≈ {fmtUsd(todayCost)}</Text>
+              {figure('td-c', `≈ ${fmtUsd(todayCost)}`, UI.good, 'title')}
             </Box>
             <Box flexDirection="column">
               <Text size="caption" dimColor>本会话</Text>
-              <Text size="title" weight="bold" color={UI.violet} tabular>≈ {fmtUsd(s.sessionCost)}</Text>
+              {figure('td-s', `≈ ${fmtUsd(s.sessionCost)}`, UI.violet, 'title')}
             </Box>
             <Box flexDirection="column">
               {compare('比昨天', yest ? yest.cost : null)}
@@ -3584,11 +3668,11 @@ async function drawDashboard($: EngineInterface, e: any, next: (e: any) => any):
           <Box flexDirection="row" columnGap={3} rowGap={1} flexWrap="wrap" alignItems="flex-end">
             <Box flexDirection="column">
               <Text size="caption" dimColor>本周总用量</Text>
-              <Text size="title" weight="bold" color={T_FG} tabular>{fmtTokens(wk.totalT)}</Text>
+              {figure('wk-t', fmtTokens(wk.totalT), T_FG, 'title')}
             </Box>
             <Box flexDirection="column">
               <Text size="caption" dimColor>API 等值</Text>
-              <Text size="title" weight="bold" color={UI.good} tabular>≈ {fmtUsd(wk.total)}</Text>
+              {figure('wk-c', `≈ ${fmtUsd(wk.total)}`, UI.good, 'title')}
             </Box>
             <Box flexDirection="column">
               {compare('比上周同期', lastSame, wk.total)}
@@ -3670,7 +3754,7 @@ async function drawDashboard($: EngineInterface, e: any, next: (e: any) => any):
               [life.longestTaskMs > 0 ? fmtSpan(life.longestTaskMs) : '—', '最长任务'],
               [`${life.longestStreak} 天`, '最长连续'],
               [`${life.currentStreak} 天`, '当前连续', life.currentStreak > 0 && life.currentStreak === life.longestStreak ? UI.good : undefined],
-            ], chartW)
+            ], chartW, prefs.fx)
             const statH = Number(src.match(/height="(\d+)"/)![1])
             return <Svg source={src} width={chartW} height={statH} alt={`累计 ${fmtCn(life.tokens)} tokens，最长连续 ${life.longestStreak} 天，目前连续 ${life.currentStreak} 天`} />
           })() : <Box flexDirection="row" flexWrap="wrap" paddingX={1} borderStyle="round" borderColor={UI.border}>
@@ -3977,6 +4061,7 @@ async function drawDashboard($: EngineInterface, e: any, next: (e: any) => any):
         )}
         {prefs.settingsTab === 'pane' && (
           <Box flexDirection="column" gap={1}>
+            {setRow('s-fx', '文字特效', '大数字的渐变与光晕；动态：数字更新时扫过一道光', choices('fx', FX_STYLES, prefs.fx, v => void changeSettings($, { fx: v })))}
             {setRow('s-limit', '额度样式', '详情面板里额度的画法', choices('limitst', LIMIT_STYLES, prefs.limitStyle, v => void changeSettings($, { limitStyle: v })))}
             {setRow('s-heat', '热力图', '一格的跨度 · 颜色代表什么', (
               <Box key="heat-both" flexDirection="row" gap={2} flexWrap="wrap">

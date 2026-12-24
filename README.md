@@ -10,6 +10,8 @@ The band above the prompt has a card plus a one-line status strip (**收起** co
 
 **Layout.** The pane has pages (概览, 明细, 费用, 历史, 全部) and a 设置 page of its own. 设置 has tabs of its own (通用, 提醒, 卡片, 状态条, 样式, 布局). 设置 › 布局 applies a ready-made layout to the pane: 默认 (everything), 极简 (limits, context, today), 费用优先 (value and costs first) or 性能优先 (calls and context first). The list under it shows, hides and moves each section up or down; a page also ends with a button for each section hidden from it. 额度样式 draws the limits as rings, ten cells or one line each, and 卡片样式 swaps the card above the prompt for a slim one about a quarter as tall.
 
+**Text effects.** The big figures have a gradient and a soft glow, and a band of light sweeps over a figure once when it changes. 设置 › 样式 › 文字特效 turns the motion or all of it off. The terminal and VS Code show plain text.
+
 **Calls and context.** The pane's 调用明细 section lists this session's model calls: time to first token, output speed, duration, new vs cached input, cache hit and cost per call, with a chart of the cache hit that names the cost of each call that missed, and filters for slow first tokens (over 8 s) and low cache hits (under 50%). 上下文组成 breaks the context window down by category, as `/context` does (a local estimate, no request), and says how long the prompt cache stays warm. The rankings also split usage by client (desktop app, CLI, VS Code / JetBrains, SDK), read from each transcript entry's `entrypoint`.
 
 **Reminders.** When a 5-hour or weekly window passes one of the thresholds picked in 设置 (80% and 95% by default), a toast says so once per window, across all sessions; turn on 系统通知 to also get a native notification. A context window over 90% gets a toast too.

@@ -158,6 +158,8 @@ export type Settings = {
   limitStyle: 'ring' | 'cells' | 'line'
   /** The card above the prompt: the full one, or one row of meters. */
   cardStyle: 'full' | 'slim'
+  /** Effects on the big figures: none, a gradient with a glow, or also a sweep of light when they change. */
+  fx: 'off' | 'still' | 'motion'
 }
 
 export type Stats = {
